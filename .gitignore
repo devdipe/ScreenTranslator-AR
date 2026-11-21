@@ -1,0 +1,43 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build & PyInstaller artifacts
+build/
+dist/
+*.spec
+assets/*.png
+backups/
+
+# Runtime user data & caches
+translation_cache.json
+pinned_translations.json
+stable_slots.json
+settings.json
+screenshots/
+sandbox_logs/
+
+# Android local build artifacts
+android_app/.gradle/
+android_app/.kotlin/
+android_app/build/
+android_app/app/build/
+android_app/local.properties
+
+# Local test videos, binaries & scratch images
+*.mp4
+*.mkv
+ScreenTranslatorAR.apk
+release/*.zip
+tests/*.jpg
+tests/*.png
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
