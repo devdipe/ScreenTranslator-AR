@@ -344,6 +344,10 @@ class OcrEngine:
         for tag in self._winocr_langs:
             if tag.lower() == cand or tag.lower().startswith(cand.split("-")[0]):
                 return tag
+        if low in ("uk", "bg", "be", "kk"):
+            for tag in self._winocr_langs:
+                if tag.lower().startswith("ru"):
+                    return tag
         if low == "auto" and self._winocr_langs:
             return self._winocr_langs[0]
         return None
@@ -1035,7 +1039,8 @@ class OcrEngine:
                 and trimmed.width < 52.0
             ):
                 continue
-            if src_l != dst_l and is_already_target_language(txt, dst_l):
+            cyr_pair = src_l in ("uk", "bg", "kk", "be") and dst_l in ("ru", "uk", "bg", "kk", "be")
+            if src_l != dst_l and not cyr_pair and is_already_target_language(txt, dst_l):
                 continue
             if check_native_ru and is_cyrillic_translit_gibberish(txt):
                 continue

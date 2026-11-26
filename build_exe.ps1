@@ -38,29 +38,18 @@ print('Icon generated:', r'$IconPath')
 $IconGen | & $Py -
 if ($LASTEXITCODE -ne 0) { throw "Icon generation failed with exit code $LASTEXITCODE" }
 
-Write-Host "[3/4] Backing up existing runtime data in dist\ScreenTranslatorAR (if any)..."
+Write-Host "[3/4] Building ScreenTranslatorAR.exe via PyInstaller (staged)..."
 $DistAppDir = Join-Path $PSScriptRoot "dist\ScreenTranslatorAR"
-$PreserveNames = @("settings.json", "translation_cache.json", "stable_slots.json", "pinned_translations.json", "bug_reports")
-$BackupDir = Join-Path $PSScriptRoot ".build_preserve_tmp"
-if (Test-Path $BackupDir) { Remove-Item -Recurse -Force $BackupDir }
-New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-$PreservedAny = $false
-if (Test-Path $DistAppDir) {
-    foreach ($item in $PreserveNames) {
-        $srcItem = Join-Path $DistAppDir $item
-        if (Test-Path $srcItem) {
-            Copy-Item -Path $srcItem -Destination (Join-Path $BackupDir $item) -Recurse -Force
-            $PreservedAny = $true
-        }
-    }
-}
+$StageDist = Join-Path $PSScriptRoot "build\dist_stage"
+$StageAppDir = Join-Path $StageDist "ScreenTranslatorAR"
+if (Test-Path $StageDist) { Remove-Item -Recurse -Force $StageDist }
 
-Write-Host "[4/4] Building ScreenTranslatorAR.exe via PyInstaller..."
 & $Py -m PyInstaller `
     --noconfirm `
     --clean `
     --onedir `
     --windowed `
+    --distpath "$StageDist" `
     --name ScreenTranslatorAR `
     --icon "$IconPath" `
     --collect-all rapidocr `
@@ -71,18 +60,20 @@ Write-Host "[4/4] Building ScreenTranslatorAR.exe via PyInstaller..."
     --hidden-import deep_translator `
     --paths "$PSScriptRoot" `
     main_alt.py
-$BuildExit = $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 
-if ($PreservedAny -and (Test-Path $DistAppDir)) {
-    foreach ($item in $PreserveNames) {
-        $bakItem = Join-Path $BackupDir $item
-        if (Test-Path $bakItem) {
-            Copy-Item -Path $bakItem -Destination (Join-Path $DistAppDir $item) -Recurse -Force
-        }
-    }
+Write-Host "[4/4] Syncing compiled files into dist\ScreenTranslatorAR while preserving user data..."
+$RunningProc = Get-Process ScreenTranslatorAR -ErrorAction SilentlyContinue
+if ($RunningProc) {
+    Write-Warning "ScreenTranslatorAR.exe is currently running (PID $($RunningProc.Id -join ', ')). Staging build left at: $StageAppDir"
+} else {
+    New-Item -ItemType Directory -Force -Path $DistAppDir | Out-Null
+    Copy-Item -Path (Join-Path $StageAppDir "ScreenTranslatorAR.exe") -Destination (Join-Path $DistAppDir "ScreenTranslatorAR.exe") -Force
+    $DistInternal = Join-Path $DistAppDir "_internal"
+    if (Test-Path $DistInternal) { Remove-Item -Recurse -Force $DistInternal }
+    Copy-Item -Path (Join-Path $StageAppDir "_internal") -Destination $DistInternal -Recurse -Force
+    Write-Host "Updated dist\ScreenTranslatorAR (user configs, caches, and bug_reports preserved)."
 }
-if (Test-Path $BackupDir) { Remove-Item -Recurse -Force $BackupDir }
-if ($BuildExit -ne 0) { throw "PyInstaller failed with exit code $BuildExit" }
 
 Write-Host ""
 Write-Host "Done! Executable ready at: dist\ScreenTranslatorAR\ScreenTranslatorAR.exe"

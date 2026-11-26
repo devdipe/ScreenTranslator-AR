@@ -154,6 +154,8 @@ def is_already_target_language(text: str, target_lang: str) -> bool:
     if not letters:
         return True
     if tl in ("ru", "uk", "bg", "be", "kk"):
+        if tl == "ru" and any(ch in "іїєґўқғңұүһәөІЇЄҐЎҚҒҢҰҮҺӘӨ" for ch in text):
+            return False
         cyr_raw = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
         if cyr_raw == 0:
             return False
@@ -881,9 +883,10 @@ class GoogleTranslatorService:
         key_to_indices: Dict[str, List[int]] = {}
 
         with self._lock:
+            cyr_pair = (self.source_lang or "").lower() in ("uk", "bg", "kk", "be") and (self.target_lang or "").lower() in ("ru", "uk", "bg", "kk", "be")
             for idx, raw in enumerate(lines):
                 text = raw.strip()
-                if not is_translatable_text(text) or is_already_target_language(text, self.target_lang):
+                if not is_translatable_text(text) or (not cyr_pair and is_already_target_language(text, self.target_lang)):
                     results[idx] = text
                     continue
                 pinned = self._lookup_pinned_locked(text)
@@ -957,6 +960,16 @@ class GoogleTranslatorService:
             return "zh-CN"
         if any("\u0400" <= ch <= "\u04ff" for ch in text):
             return "ru"
+        if any("\u0e00" <= ch <= "\u0e7f" for ch in text):
+            return "th"
+        if any("\u0600" <= ch <= "\u06ff" for ch in text):
+            return "ar"
+        if any("\u0590" <= ch <= "\u05ff" for ch in text):
+            return "he"
+        if any("\u0900" <= ch <= "\u097f" for ch in text):
+            return "hi"
+        if any("\u0370" <= ch <= "\u03ff" for ch in text):
+            return "el"
         return "en"
 
     def _query_google_single_client(self, text: str, client_tag: str) -> Optional[str]:
@@ -1028,7 +1041,8 @@ class GoogleTranslatorService:
                         self._at_backoff_until = time.perf_counter() + 45.0
             except Exception as exc:
                 log.debug("Google chunk translate (%s) failed: %s", client_tag, exc)
-        return list(self._pool.map(self._translate_single_gtx, cleaned_chunk))
+        # Never re-submit onto self._pool from inside a pooled _translate_chunk_gtx task (would deadlock).
+        return [self._translate_single_gtx(item) for item in cleaned_chunk]
 
     def _translate_batch_remote(self, texts: List[str]) -> List[Optional[str]]:
         self._last_request_ts = time.perf_counter()
