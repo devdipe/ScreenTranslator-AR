@@ -6,6 +6,25 @@ if (-not (Test-Path $Py)) {
     throw "Virtual environment not found at $Py. Create .venv and install requirements.txt first."
 }
 
+$VersionFile = Join-Path $PSScriptRoot "version.json"
+$TodayStr = Get-Date -Format "yyyy-MM-dd"
+if (Test-Path $VersionFile) {
+    $VerMeta = Get-Content $VersionFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $CurVer = [string]$VerMeta.version
+    $LastDate = [string]$VerMeta.date
+} else {
+    $CurVer = "1.0.1"
+    $LastDate = $TodayStr
+}
+if ($LastDate -and ($LastDate -ne $TodayStr)) {
+    $vParts = $CurVer.Split(".")
+    if ($vParts.Count -eq 3) {
+        $CurVer = "$($vParts[0]).$($vParts[1]).$([int]$vParts[2] + 1)"
+    }
+}
+@{ version = $CurVer; date = $TodayStr } | ConvertTo-Json | Set-Content $VersionFile -Encoding UTF8
+Write-Host "[Build] Target release version: v$CurVer ($TodayStr)"
+
 New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "assets") | Out-Null
 $IconPath = Join-Path $PSScriptRoot "assets\icon.ico"
 
@@ -58,6 +77,7 @@ if (Test-Path $StageDist) { Remove-Item -Recurse -Force $StageDist }
     --collect-submodules winocr `
     --hidden-import dxcam `
     --hidden-import deep_translator `
+    --hidden-import bidi.algorithm `
     --paths "$PSScriptRoot" `
     main_alt.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }

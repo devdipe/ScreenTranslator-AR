@@ -273,6 +273,8 @@ class OcrEngine:
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             }
         )
+        self._rec_engines: dict[str, object] = {"default": self._ocr}
+        self._active_rec_profile: str = "default"
         # Visual crop cache: list of (sig_vec_flat, aspect_ratio, text, score)
         self._crop_cache_sigs: Optional[np.ndarray] = None  # (K, 576) float32
         self._crop_cache_meta: List[Tuple[float, str, float]] = []
@@ -300,6 +302,49 @@ class OcrEngine:
         if norm < 1e-3:
             return None
         return (thumb.reshape(-1) / norm), (float(w) / float(h))
+
+    def _get_rec_engine(self) -> object:
+        """Return script-appropriate RapidOCR recognizer lazily for languages not covered by PP-OCRv6_rec_small."""
+        from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # type: ignore
+
+        src_l = (self.config.source_lang or "auto").lower()
+        profile_map = {
+            "ko": ("korean", LangRec.KOREAN),
+            "th": ("th", LangRec.TH),
+            "el": ("el", LangRec.EL),
+            "ar": ("arabic", LangRec.ARABIC),
+            "hi": ("devanagari", LangRec.DEVANAGARI),
+            "uk": ("eslav", LangRec.ESLAV),
+            "be": ("eslav", LangRec.ESLAV),
+            "ru": ("cyrillic", LangRec.CYRILLIC),
+            "bg": ("cyrillic", LangRec.CYRILLIC),
+            "kk": ("cyrillic", LangRec.CYRILLIC),
+        }
+        profile, lang_rec = profile_map.get(src_l, ("default", None))
+        if profile != self._active_rec_profile:
+            self._crop_cache_sigs = None
+            self._crop_cache_meta.clear()
+            self._active_rec_profile = profile
+        if profile in self._rec_engines:
+            return self._rec_engines[profile]
+        if lang_rec is not None:
+            try:
+                eng = RapidOCR(
+                    params={
+                        "Global.use_cls": False,
+                        "Rec.ocr_version": OCRVersion.PPOCRV5,
+                        "Rec.model_type": ModelType.MOBILE,
+                        "Rec.lang_type": lang_rec,
+                        "Rec.rec_batch_num": 6,
+                        "EngineConfig.onnxruntime.intra_op_num_threads": 4,
+                        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                    }
+                )
+                self._rec_engines[profile] = eng
+                return eng
+            except Exception as exc:
+                log.debug("Failed to initialize PP-OCRv5 recognizer for %s: %s", profile, exc)
+        return self._ocr
 
     def _lookup_crop_cache(self, sig_vec: np.ndarray, aspect: float) -> Optional[Tuple[str, float]]:
         if self._crop_cache_sigs is None or len(self._crop_cache_meta) == 0:
@@ -616,7 +661,7 @@ class OcrEngine:
 
         if missing_chunks:
             try:
-                rec_res = self._ocr.recognize_txt(missing_chunks)
+                rec_res = self._get_rec_engine().recognize_txt(missing_chunks)
                 rec_txts = getattr(rec_res, "txts", None) or []
                 rec_scores = getattr(rec_res, "scores", None) or []
                 grouped_txts: dict[int, List[str]] = {}
@@ -647,7 +692,9 @@ class OcrEngine:
                 continue
             if not is_translatable_text(txt, self.config.min_text_length):
                 continue
-            if (self.config.source_lang or "auto").lower() in ("auto", "en") and is_cyrillic_translit_gibberish(txt):
+            src_chk = (self.config.source_lang or "auto").lower()
+            dst_chk = (self.config.target_lang or "ru").lower()
+            if dst_chk in ("ru", "uk", "bg", "be", "kk") and src_chk not in ("ru", "uk", "bg", "be", "kk") and is_cyrillic_translit_gibberish(txt):
                 continue
             bw = float(np.linalg.norm(quad[1] - quad[0]))
             bh = float(np.linalg.norm(quad[3] - quad[0]))
@@ -1014,7 +1061,7 @@ class OcrEngine:
     ) -> List[OcrLine]:
         src_l = (self.config.source_lang or "auto").lower()
         dst_l = (self.config.target_lang or "ru").lower()
-        check_native_ru = (src_l in ("auto", "en")) and (dst_l in ("ru", "uk", "bg", "be", "kk"))
+        check_native_ru = (src_l not in ("ru", "uk", "bg", "be", "kk")) and (dst_l in ("ru", "uk", "bg", "be", "kk"))
         ru_tag = next((t for t in self._winocr_langs if t.lower().startswith("ru")), None)
 
         cleaned: List[OcrLine] = []
