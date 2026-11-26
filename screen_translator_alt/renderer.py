@@ -226,10 +226,17 @@ class SignRenderer:
         ink = np.median(cand_px, axis=0)
         lum_fg = 0.299 * float(ink[0]) + 0.587 * float(ink[1]) + 0.114 * float(ink[2])
 
+        fg_chroma_raw = float(ink.max() - ink.min())
+        min_contrast = 125.0 if fg_chroma_raw < 42.0 else 95.0
         contrast = abs(lum_fg - lum_bg)
-        if contrast < 50.0:
+        wrong_polarity = (lum_bg < 95.0 and lum_fg < lum_bg) or (lum_bg > 165.0 and lum_fg > lum_bg)
+        if contrast < min_contrast or wrong_polarity:
             target_arr = np.array(default_fg, dtype=np.float32)
-            ink = 0.55 * ink + 0.45 * target_arr
+            if wrong_polarity or contrast < 45.0:
+                blend_t = 0.88
+            else:
+                blend_t = min(0.92, max(0.55, (min_contrast - contrast) / max(30.0, abs(float(target_arr.mean()) - lum_fg) + 20.0)))
+            ink = (1.0 - blend_t) * ink + blend_t * target_arr
             lum_fg = 0.299 * float(ink[0]) + 0.587 * float(ink[1]) + 0.114 * float(ink[2])
             contrast = abs(lum_fg - lum_bg)
 

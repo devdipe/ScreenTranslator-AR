@@ -38,7 +38,24 @@ print('Icon generated:', r'$IconPath')
 $IconGen | & $Py -
 if ($LASTEXITCODE -ne 0) { throw "Icon generation failed with exit code $LASTEXITCODE" }
 
-Write-Host "[3/3] Building ScreenTranslatorAR.exe via PyInstaller..."
+Write-Host "[3/4] Backing up existing runtime data in dist\ScreenTranslatorAR (if any)..."
+$DistAppDir = Join-Path $PSScriptRoot "dist\ScreenTranslatorAR"
+$PreserveNames = @("settings.json", "translation_cache.json", "stable_slots.json", "pinned_translations.json", "bug_reports")
+$BackupDir = Join-Path $PSScriptRoot ".build_preserve_tmp"
+if (Test-Path $BackupDir) { Remove-Item -Recurse -Force $BackupDir }
+New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+$PreservedAny = $false
+if (Test-Path $DistAppDir) {
+    foreach ($item in $PreserveNames) {
+        $srcItem = Join-Path $DistAppDir $item
+        if (Test-Path $srcItem) {
+            Copy-Item -Path $srcItem -Destination (Join-Path $BackupDir $item) -Recurse -Force
+            $PreservedAny = $true
+        }
+    }
+}
+
+Write-Host "[4/4] Building ScreenTranslatorAR.exe via PyInstaller..."
 & $Py -m PyInstaller `
     --noconfirm `
     --clean `
@@ -54,7 +71,18 @@ Write-Host "[3/3] Building ScreenTranslatorAR.exe via PyInstaller..."
     --hidden-import deep_translator `
     --paths "$PSScriptRoot" `
     main_alt.py
-if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
+$BuildExit = $LASTEXITCODE
+
+if ($PreservedAny -and (Test-Path $DistAppDir)) {
+    foreach ($item in $PreserveNames) {
+        $bakItem = Join-Path $BackupDir $item
+        if (Test-Path $bakItem) {
+            Copy-Item -Path $bakItem -Destination (Join-Path $DistAppDir $item) -Recurse -Force
+        }
+    }
+}
+if (Test-Path $BackupDir) { Remove-Item -Recurse -Force $BackupDir }
+if ($BuildExit -ne 0) { throw "PyInstaller failed with exit code $BuildExit" }
 
 Write-Host ""
 Write-Host "Done! Executable ready at: dist\ScreenTranslatorAR\ScreenTranslatorAR.exe"

@@ -122,11 +122,21 @@ def is_translatable_text(text: str, min_len: int = 2) -> bool:
         return False
     if " " not in cleaned and _TELEMETRY_ID_RE.match(cleaned):
         return False
-    # Reject single repeated-letter OCR texture glitches (e.g. "iii", "Tliiliilii", "mmm")
+    # Reject single repeated-letter OCR texture glitches (e.g. "iii", "Tliiliilii", "mmm");
+    # never reject genuine Japanese kana words like "いいえ" or "ははは".
     letters_only = [c for c in low if c.isalpha()]
     if not has_cjk and len(letters_only) < 2:
         return False
-    if len(letters_only) >= 3:
+    # Reject UI/waveform/divider artifacts like "???川………" (audio bars misread as barcode kanji + dots)
+    if has_cjk:
+        _BARCODE_KANJI = {"川", "一", "二", "三", "丨", "工", "十", "山", "小", "州"}
+        if len(letters_only) == 1 and len(cleaned) >= 4:
+            return False
+        if len(letters_only) <= 2 and all(c in _BARCODE_KANJI for c in letters_only):
+            punct_cnt = sum(1 for c in cleaned if not c.isalnum() and not c.isspace())
+            if punct_cnt >= 2:
+                return False
+    if not has_cjk and len(letters_only) >= 3:
         most_common = max(letters_only.count(ch) for ch in set(letters_only))
         if (most_common / len(letters_only)) >= 0.65 and " " not in low:
             return False
@@ -226,6 +236,9 @@ class GoogleTranslatorService:
     """Cached batched Google Translate client with Mini Screen Memory, auto-stable slots, and Pinned store."""
 
     _GTX_URL = "https://translate.googleapis.com/translate_a/single"
+    _CLIENTS5_URL = "https://clients5.google.com/translate_a/t"
+    _MYMEMORY_URL = "https://api.mymemory.translated.net/get"
+    _JP_DASH_FIX_RE = re.compile(r"(?<=[\u3041-\u3096\u30a1-\u30f6])一(?=[\u3041-\u3096\u30a1-\u30f6]|$)")
 
     def __init__(
         self,
@@ -264,10 +277,12 @@ class GoogleTranslatorService:
                 "Connection": "keep-alive",
             }
         )
-        self._pool = ThreadPoolExecutor(max_workers=6)
+        self._pool = ThreadPoolExecutor(max_workers=3)
         self._last_request_ts = 0.0
         self._last_save_ts = 0.0
         self._last_stable_save_ts = 0.0
+        self._gtx_backoff_until = 0.0
+        self._at_backoff_until = 0.0
         self._load_cache()
         self._load_pinned()
         self._load_stable_slots()
@@ -923,33 +938,97 @@ class GoogleTranslatorService:
         self.save_cache(force=False)
         return [r if r is not None else "" for r in results]
 
-    def _translate_chunk_gtx(self, chunk: List[str]) -> List[Optional[str]]:
-        if len(chunk) == 1:
-            return [self._translate_single_gtx(chunk[0])]
-        joined = "\n".join(chunk)
+    @staticmethod
+    def _clean_cjk_query(text: str) -> str:
+        if any("\u3040" <= ch <= "\u30ff" for ch in text):
+            return GoogleTranslatorService._JP_DASH_FIX_RE.sub("ー", text)
+        return text
+
+    @staticmethod
+    def _infer_script_lang(text: str, configured: str) -> str:
+        c = (configured or "auto").strip()
+        if c and c.lower() != "auto":
+            return c
+        if any("\u3040" <= ch <= "\u30ff" for ch in text):
+            return "ja"
+        if any("\uac00" <= ch <= "\ud7af" for ch in text):
+            return "ko"
+        if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+            return "zh-CN"
+        if any("\u0400" <= ch <= "\u04ff" for ch in text):
+            return "ru"
+        return "en"
+
+    def _query_google_single_client(self, text: str, client_tag: str) -> Optional[str]:
+        now = time.perf_counter()
+        if client_tag == "gtx" and now < self._gtx_backoff_until:
+            return None
+        if client_tag == "at" and now < self._at_backoff_until:
+            return None
+        q = self._clean_cjk_query(text)
         try:
             resp = self._session.get(
                 self._GTX_URL,
                 params={
-                    "client": "gtx",
+                    "client": client_tag,
                     "sl": self.source_lang,
                     "tl": self.target_lang,
                     "dt": "t",
-                    "q": joined,
+                    "q": q,
                 },
-                timeout=(1.0, 2.5),
+                timeout=(1.2, 2.5),
             )
-            if resp.status_code == 200:
+            if resp.status_code == 200 and resp.text:
                 data = resp.json()
-                combined = "".join(seg[0] for seg in data[0] if seg and seg[0])
-                parts = [p.strip() for p in combined.split("\n")]
-                if len(parts) == len(chunk):
-                    return [p if p else None for p in parts]
-        except (requests.Timeout, requests.ConnectionError):
+                res = "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+                return res or None
+            if resp.status_code == 429:
+                if client_tag == "gtx":
+                    self._gtx_backoff_until = time.perf_counter() + 45.0
+                elif client_tag == "at":
+                    self._at_backoff_until = time.perf_counter() + 45.0
+        except Exception:
             pass
-        except Exception as exc:
-            log.debug("GTX chunk translate failed: %s", exc)
-        return list(self._pool.map(self._translate_single_gtx, chunk))
+        return None
+
+    def _translate_chunk_gtx(self, chunk: List[str]) -> List[Optional[str]]:
+        if len(chunk) == 1:
+            return [self._translate_single_gtx(chunk[0])]
+        cleaned_chunk = [self._clean_cjk_query(item) for item in chunk]
+        joined = "\n".join(cleaned_chunk)
+        now = time.perf_counter()
+        clients_to_try = []
+        if now >= self._gtx_backoff_until:
+            clients_to_try.append("gtx")
+        if now >= self._at_backoff_until:
+            clients_to_try.append("at")
+        for client_tag in clients_to_try:
+            try:
+                resp = self._session.get(
+                    self._GTX_URL,
+                    params={
+                        "client": client_tag,
+                        "sl": self.source_lang,
+                        "tl": self.target_lang,
+                        "dt": "t",
+                        "q": joined,
+                    },
+                    timeout=(1.2, 2.8),
+                )
+                if resp.status_code == 200 and resp.text:
+                    data = resp.json()
+                    combined = "".join(seg[0] for seg in data[0] if seg and seg[0])
+                    parts = [p.strip() for p in combined.split("\n")]
+                    if len(parts) == len(chunk):
+                        return [p if p else None for p in parts]
+                elif resp.status_code == 429:
+                    if client_tag == "gtx":
+                        self._gtx_backoff_until = time.perf_counter() + 45.0
+                    else:
+                        self._at_backoff_until = time.perf_counter() + 45.0
+            except Exception as exc:
+                log.debug("Google chunk translate (%s) failed: %s", client_tag, exc)
+        return list(self._pool.map(self._translate_single_gtx, cleaned_chunk))
 
     def _translate_batch_remote(self, texts: List[str]) -> List[Optional[str]]:
         self._last_request_ts = time.perf_counter()
@@ -979,29 +1058,52 @@ class GoogleTranslatorService:
         return out
 
     def _translate_single_gtx(self, text: str) -> Optional[str]:
+        for client_tag in ("gtx", "at"):
+            res = self._query_google_single_client(text, client_tag)
+            if res:
+                return res
+        q = self._clean_cjk_query(text)
+        # Fallback mirror 1: clients5.google.com/translate_a/t
         try:
             resp = self._session.get(
-                self._GTX_URL,
+                self._CLIENTS5_URL,
                 params={
-                    "client": "gtx",
+                    "client": "dict-chrome-ex",
                     "sl": self.source_lang,
                     "tl": self.target_lang,
-                    "dt": "t",
-                    "q": text,
+                    "q": q,
                 },
-                timeout=(1.0, 2.5),
+                timeout=(1.4, 3.0),
             )
-            if resp.status_code == 200:
+            if resp.status_code == 200 and resp.text:
                 data = resp.json()
-                res = "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
-                return res or None
-        except (requests.Timeout, requests.ConnectionError):
-            pass
+                if isinstance(data, list) and data:
+                    first = data[0]
+                    cand = first[0] if isinstance(first, list) and first else first
+                    if isinstance(cand, str) and cand.strip():
+                        return cand.strip()
         except Exception:
             pass
-        return self._translate_single_fallback(text)
+        return self._translate_single_fallback(q)
 
     def _translate_single_fallback(self, text: str) -> Optional[str]:
+        # Fallback mirror 2: MyMemory public translation API (immune to Google 429 bursts)
+        sl = self._infer_script_lang(text, self.source_lang)
+        tl = self.target_lang
+        if sl.lower() != tl.lower():
+            try:
+                resp = self._session.get(
+                    self._MYMEMORY_URL,
+                    params={"q": text, "langpair": f"{sl}|{tl}"},
+                    timeout=(1.5, 3.5),
+                )
+                if resp.status_code == 200 and resp.text:
+                    data = resp.json()
+                    txt = str(data.get("responseData", {}).get("translatedText", "") or "").strip()
+                    if txt and txt.lower() != text.lower() and "mymemory warning" not in txt.lower():
+                        return txt
+            except Exception:
+                pass
         try:
             from deep_translator import GoogleTranslator  # type: ignore
 

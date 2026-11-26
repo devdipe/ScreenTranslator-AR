@@ -647,11 +647,12 @@ class OcrEngine:
                 continue
             bw = float(np.linalg.norm(quad[1] - quad[0]))
             bh = float(np.linalg.norm(quad[3] - quad[0]))
-            # Filter hallucinated CJK glyph guesses on large stylized game icons (e.g. Gear/Camera buttons)
+            # Filter hallucinated pure-Kanji icon noise on game HUD icons (never drop real Japanese kana or crisp Kanji >=0.72)
             if (self.config.source_lang or "auto").lower() in ("auto", "en"):
-                cjk_cnt = sum(1 for ch in txt if ("\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff"))
+                has_jp_kana = any("\u3040" <= ch <= "\u30ff" for ch in txt)
+                cjk_cnt = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
                 lat_cnt = sum(1 for ch in txt if ("a" <= ch.lower() <= "z"))
-                if cjk_cnt > 0 and lat_cnt == 0 and len(txt) <= 5 and (conf < 0.78 or (bh >= 50.0 and bw <= bh * 5.2)):
+                if not has_jp_kana and cjk_cnt > 0 and lat_cnt == 0 and len(txt) <= 5 and conf < 0.72:
                     continue
             if len(txt) <= 8 and " " not in txt:
                 max_expected_w = bh * (0.72 * len(txt) + 1.4)
@@ -712,9 +713,15 @@ class OcrEngine:
         win_lines, garbled_quads, has_3d_tilt = self._winocr_detect(
             work_bgr, fast_scale=fast_only, roi_y=roi_y if fast_only else None
         )
-        # Fast path: pure WinOCR (~28-55ms) during motion/subtitles; do NOT fall back to heavy DBNet
-        # unless strongly tilted 3D geometry is present.
-        if fast_only and not has_3d_tilt and self._resolve_winocr_lang() is not None:
+        # Fast path: pure WinOCR (~28-55ms) during English motion/subtitles; if 'auto' finds zero English lines
+        # (e.g. Japanese/Chinese/Korean screen without a Windows CJK pack), fall through to fast RapidOCR cleanly.
+        src_l = (self.config.source_lang or "auto").lower()
+        if (
+            fast_only
+            and not has_3d_tilt
+            and self._resolve_winocr_lang() is not None
+            and (win_lines or src_l not in ("auto", "ja", "ko", "zh-cn", "zh-tw"))
+        ):
             merged_fast = _merge_horizontal_ocr_lines(win_lines, frame_bgr=work_bgr)
             return self._finalize_detected_lines(work_bgr, merged_fast, fast_only=True)
 
@@ -729,7 +736,10 @@ class OcrEngine:
 
         dh, dw = det_bgr.shape[:2]
         max_side = max(dh, dw)
-        dbnet_limit = min(self.config.ocr_max_side, 640) if fast_only else self.config.ocr_max_side
+        if fast_only:
+            dbnet_limit = min(self.config.ocr_max_side, 960 if src_l in ("ja", "ko", "zh-cn", "zh-tw") else 800)
+        else:
+            dbnet_limit = self.config.ocr_max_side
         scale = 1.0
         if max_side > dbnet_limit:
             scale = dbnet_limit / float(max_side)
@@ -1011,9 +1021,14 @@ class OcrEngine:
             txt = trimmed.text.strip()
             if not is_translatable_text(txt, self.config.min_text_length):
                 continue
+            has_cjk_ch = any(
+                ("\u3040" <= c <= "\u30ff") or ("\u4e00" <= c <= "\u9fff") or ("\uac00" <= c <= "\ud7af")
+                for c in txt
+            )
             letters_only = [c for c in txt if c.isalpha()]
             if (
-                len(letters_only) <= 3
+                not has_cjk_ch
+                and len(letters_only) <= 3
                 and " " not in txt
                 and txt.lower() not in _short_ui_keep
                 and trimmed.height < 18.0
@@ -1082,6 +1097,30 @@ class OcrEngine:
                         cleaned = [ln for idx, ln in enumerate(cleaned) if idx not in drop_c_idxs]
                 except Exception:
                     pass
+        if len(cleaned) >= 2:
+            polys = [ln.quad.reshape(4, 2).astype(np.float32) for ln in cleaned]
+            areas = [max(1.0, float(cv2.contourArea(p))) for p in polys]
+            keep_mask = [True] * len(cleaned)
+            for i in range(len(cleaned)):
+                if not keep_mask[i]:
+                    continue
+                for j in range(i + 1, len(cleaned)):
+                    if not keep_mask[j]:
+                        continue
+                    try:
+                        inter_a, _ = cv2.intersectConvexConvex(polys[i], polys[j])
+                    except Exception:
+                        inter_a = 0.0
+                    if (float(inter_a) / min(areas[i], areas[j])) >= 0.60:
+                        si = len(cleaned[i].text.strip())
+                        sj = len(cleaned[j].text.strip())
+                        if (si, areas[i]) >= (sj, areas[j]):
+                            keep_mask[j] = False
+                        else:
+                            keep_mask[i] = False
+                            break
+            if not all(keep_mask):
+                cleaned = [ln for ln, k in zip(cleaned, keep_mask) if k]
         return cleaned
 
 
@@ -1130,7 +1169,12 @@ def _merge_horizontal_ocr_lines(
                         continue
                     gap_x = bx0 - ax1
                     min_h_ab = min(ah, bh)
-                    if -0.35 * min_h_ab <= gap_x <= 0.85 * min_h_ab:
+                    max_inline_gap = (
+                        1.25 * min_h_ab
+                        if cur.text.rstrip().endswith(("、", "。", "，", "！", "？", "…"))
+                        else 0.85 * min_h_ab
+                    )
+                    if -0.35 * min_h_ab <= gap_x <= max_inline_gap:
                         if gap_x > 0.42 * min_h_ab and not _same_surface_bg(frame_bgr, cur, cand):
                             continue
                         if gap_x < best_gap:
@@ -1147,9 +1191,18 @@ def _merge_horizontal_ocr_lines(
                         [[nx0, ny0], [nx1, ny0], [nx1, ny1], [nx0, ny1]],
                         dtype=np.float32,
                     )
+                    t_a = cur.text.strip()
+                    t_b = cand.text.strip()
+                    cjk_join = (
+                        t_a
+                        and t_b
+                        and (("\u3040" <= t_a[-1] <= "\u9fff") or t_a[-1] in "、。，！？…")
+                        and ("\u3040" <= t_b[0] <= "\u9fff")
+                    )
+                    joined_txt = f"{t_a}{t_b}" if cjk_join else f"{t_a} {t_b}".strip()
                     cur = OcrLine(
                         quad=new_quad,
-                        text=f"{cur.text.strip()} {cand.text.strip()}".strip(),
+                        text=joined_txt,
                         confidence=min(cur.confidence, cand.confidence),
                     )
                     changed = True
