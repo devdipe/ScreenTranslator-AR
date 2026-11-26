@@ -22,7 +22,8 @@ if ($LastDate -and ($LastDate -ne $TodayStr)) {
         $CurVer = "$($vParts[0]).$($vParts[1]).$([int]$vParts[2] + 1)"
     }
 }
-@{ version = $CurVer; date = $TodayStr } | ConvertTo-Json | Set-Content $VersionFile -Encoding UTF8
+$verJson = (@{ version = $CurVer; date = $TodayStr } | ConvertTo-Json)
+[System.IO.File]::WriteAllText($VersionFile, $verJson, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "[Build] Target release version: v$CurVer ($TodayStr)"
 
 New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "assets") | Out-Null
