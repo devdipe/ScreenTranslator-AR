@@ -22,7 +22,7 @@ from .demo_3d import composite_rgba_perspective
 from .ocr_engine import OcrEngine, SignCluster, cluster_lines_into_planes
 from .render_audit import RenderAuditLogger
 from .renderer import SignRenderer
-from .tracker import PerspectiveTracker, TrackedSign, _quad_overlap_ratio
+from .tracker import PerspectiveTracker, TrackedSign, _quad_overlap_ratio, _text_identity, _text_similarity
 from .translator import GoogleTranslatorService, is_already_target_language, is_translatable_text
 
 log = logging.getLogger(__name__)
@@ -206,8 +206,10 @@ def translate_clusters_coherent(
         if is_joined:
             full_ru = translated_flat[cur] if cur < len(translated_flat) else ""
             cur += 1
+            original = queries[cur - 1]
             out_per_cluster.append(
-                None if full_ru is None else _split_translation_across_lines(full_ru, [ln.text for ln in c.lines])
+                None if not full_ru or full_ru.strip().casefold() == original.strip().casefold()
+                else _split_translation_across_lines(full_ru, [ln.text for ln in c.lines])
             )
         else:
             part = translated_flat[cur : cur + cnt]
@@ -689,6 +691,44 @@ class TranslationBatch:
     ocr_owner: str = "normal"
 
 
+@dataclass
+class SubtitleDraft:
+    cluster: SignCluster
+    text: str
+    fid: int
+    changed_at: float
+    seen_at: float
+    check_at: float
+    ready_at: float
+    owner: str
+    batch: Optional[TranslationBatch]
+    growth_interval: float = 0.0
+
+
+def _same_subtitle_row(first: SignCluster, second: SignCluster, width: int) -> bool:
+    a, b = first.lines[0], second.lines[0]
+    ax, ay = a.center
+    bx, by = b.center
+    return (
+        abs(ay - by) <= max(10.0, 0.66 * min(a.height, b.height))
+        and (abs(ax - bx) <= 0.060 * width or _quad_overlap_ratio(a.quad, b.quad) >= 0.23)
+    )
+
+
+def _subtitle_settle_time(cluster: SignCluster, growth_interval: float) -> float:
+    ending = cluster.lines[-1].text.strip()
+    if growth_interval:
+        return min(0.48, max(0.165, 1.48 * growth_interval))
+    if ending.endswith(("…", "...", "、", ",", "，")):
+        return 0.19
+    if ending.endswith(("。", "！", "？", ".", "!", "?", "」", "』")):
+        return 0.026
+    # A few kana centered in the dialogue zone are often the start of typing.
+    if len(ending) < 7 and any("\u3040" <= char <= "\u9fff" for char in ending):
+        return 0.26 if len(ending) < 5 else 0.225
+    return 0.036
+
+
 class LiveTranslatorPipeline:
     """Runs fast 60 FPS optical-flow tracking + async background OCR/Google Translate."""
 
@@ -771,6 +811,7 @@ class LiveTranslatorPipeline:
             lane: [] for lane in self._translation_workers
         }
         self._retry_after: Dict[Tuple[str, str], float] = {}
+        self._subtitle_drafts: List[SubtitleDraft] = []
         self._last_mon_check_ts = 0.0
         self._history_lock = threading.Lock()
         self._recent_history: List[Tuple[str, str]] = []
@@ -889,12 +930,18 @@ class LiveTranslatorPipeline:
         overlays: Sequence[Optional[np.ndarray]],
     ) -> None:
         fh, fw = frame_bgr.shape[:2]
-        tk_g = self.tracker.to_tracking_gray(frame_bgr)
+        tk_g = None
         for c, tl, rgba in zip(clusters, tr_per_cluster, overlays):
+            # Dialogue changes at the same coordinates. Cache the translation
+            # text, but let current OCR verify the picture before displaying it.
+            if c.is_subtitle or c.is_speaker:
+                continue
             dst = " ".join(s.strip() for s in tl if s.strip())
             if not dst or not c.signature:
                 continue
             bb = _quad_bbox_norm(c.screen_quad, fw, fh)
+            if tk_g is None:
+                tk_g = self.tracker.to_tracking_gray(frame_bgr)
             ref_th = self.tracker._extract_canon_thumb(tk_g, c.screen_quad)
             self.translator.record_screen_segment(
                 orig_src=c.signature,
@@ -1060,6 +1107,7 @@ class LiveTranslatorPipeline:
             for batches in self._queued_batches.values():
                 batches.clear()
             self._retry_after.clear()
+            self._subtitle_drafts.clear()
             if clear:
                 self.tracker.clear(reset_history=reset_history)
 
@@ -1106,6 +1154,10 @@ class LiveTranslatorPipeline:
         with self._apply_lock:
             if not self._valid_batch(batch.generation):
                 return
+            if lane == "subtitle":
+                updates = [update for update in updates if not self._subtitle_superseded(batch, update[0])]
+            if not updates:
+                return
             self.tracker.apply_ocr_updates(batch.fid, batch.frame, updates, owner=batch.ocr_owner)
         # Persistence work is independent of showing a still-current translation.
         self._record_history(rendered_clusters, rendered_translations)
@@ -1114,13 +1166,118 @@ class LiveTranslatorPipeline:
                 batch.frame, rendered_clusters, rendered_translations, rendered_images
             )
 
-    def _submit_translation(self, batch: TranslationBatch, owner: str) -> None:
-        for is_subtitle, lane in ((True, "subtitle"), (False, owner)):
-            pending = [item for item in batch.pending if item[0].is_subtitle == is_subtitle]
-            if pending and self._valid_batch(batch.generation):
-                self._submit_translation_lane(
-                    TranslationBatch(batch.generation, batch.fid, batch.frame, pending, owner), lane
+    def _subtitle_superseded(self, batch: TranslationBatch, cluster: SignCluster) -> bool:
+        return any(
+            draft.fid >= batch.fid and draft.text != _text_identity(cluster.signature)
+            and _same_subtitle_row(draft.cluster, cluster, batch.frame.shape[1])
+            for draft in self._subtitle_drafts
+        )
+
+    def _stage_subtitle(
+        self, batch: TranslationBatch, owner: str, item: Tuple[SignCluster, Optional[int]],
+    ) -> Optional[TranslationBatch]:
+        cluster, _ = item
+        text = _text_identity(cluster.signature)
+        now = time.perf_counter()
+        job = TranslationBatch(batch.generation, batch.fid, batch.frame, [item], owner)
+        with self._apply_lock:
+            if not self._valid_batch(batch.generation):
+                return None
+            drafts = self._subtitle_drafts
+            drafts[:] = [draft for draft in drafts if now - draft.seen_at < 1.6]
+            draft = next((
+                d for d in drafts if _same_subtitle_row(d.cluster, cluster, batch.frame.shape[1])
+            ), None)
+            if draft is None:
+                ready_at = now + _subtitle_settle_time(cluster, 0.0)
+                drafts.append(SubtitleDraft(cluster, text, batch.fid, now, now, ready_at, ready_at, owner, job))
+                del drafts[:-8]
+                return None
+            if batch.fid < draft.fid:
+                return None
+            if text == draft.text and draft.batch is None:
+                draft.cluster, draft.fid, draft.seen_at = cluster, batch.fid, now
+                return job
+            if text != draft.text:
+                elapsed = now - draft.changed_at
+                old_prefix = draft.text.rstrip(".…、,，")
+                grows = len(text) > len(draft.text) and (
+                    text.startswith(draft.text)
+                    or (len(old_prefix) >= 3 and text.startswith(old_prefix) and len(old_prefix) < len(draft.text))
                 )
+                # A brief OCR dropout at the end is common while the line grows.
+                # A genuinely shorter line can take over after the bounded retry.
+                if draft.text.startswith(text) and elapsed < max(0.25, draft.growth_interval * 1.5):
+                    return None
+                same_reading = (
+                    draft.batch is not None and not grows
+                    and len(text) >= 9 and abs(len(text) - len(draft.text)) <= 1
+                    and len(cluster.lines) == len(draft.cluster.lines)
+                    and _text_similarity(draft.text, text) >= 0.92
+                    and tuple(c for c in draft.text if c.isdecimal()) == tuple(c for c in text if c.isdecimal())
+                )
+                if not same_reading:
+                    if grows and elapsed < 1.0:
+                        interval = draft.growth_interval or elapsed
+                        draft.growth_interval = max(0.10, 0.65 * interval + 0.35 * elapsed)
+                    else:
+                        draft.growth_interval = 0.0
+                    draft.changed_at = now
+                    draft.ready_at = draft.check_at = now + _subtitle_settle_time(cluster, draft.growth_interval)
+                draft.text = text
+            draft.cluster, draft.fid, draft.seen_at = cluster, batch.fid, now
+            draft.owner = owner
+            if now >= draft.ready_at:
+                draft.batch = None
+                return job
+            draft.batch = job
+            return None
+
+    def _check_subtitle_drafts(
+        self, generation: int, fid: int, frame: np.ndarray, owner: str, now: float,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """Release an unchanged capture or request a fresh OCR reading after the quiet period."""
+        ready = []
+        areas = []
+        h, w = frame.shape[:2]
+        with self._apply_lock:
+            if not self._valid_batch(generation):
+                return None
+            drafts = self._subtitle_drafts
+            drafts[:] = [draft for draft in drafts if now - draft.seen_at < 1.6]
+            for draft in drafts:
+                if draft.batch is None or draft.owner != owner or now < draft.check_at:
+                    continue
+                if draft.fid == fid and draft.batch.frame is frame:
+                    ready.append(draft.batch)
+                    draft.batch = None
+                    continue
+                draft.check_at = now + 0.16
+                _, y0 = draft.cluster.screen_quad.min(axis=0)
+                _, y1 = draft.cluster.screen_quad.max(axis=0)
+                areas.append((float(y0), float(y1)))
+        for batch in ready:
+            self._submit_translation_lane(batch, "subtitle")
+        if not areas:
+            return None
+        return (round(0.12*w), max(0, round(min(a for a, _ in areas) - 0.045*h)),
+                round(0.88*w), min(h, round(max(b for _, b in areas) + 0.082*h)))
+
+    def _submit_translation(self, batch: TranslationBatch, owner: str) -> None:
+        if not self._valid_batch(batch.generation):
+            return
+        pending_ui = []
+        for item in batch.pending:
+            if item[0].is_subtitle:
+                ready = self._stage_subtitle(batch, owner, item)
+                if ready is not None:
+                    self._submit_translation_lane(ready, "subtitle")
+            else:
+                pending_ui.append(item)
+        if pending_ui:
+            self._submit_translation_lane(
+                TranslationBatch(batch.generation, batch.fid, batch.frame, pending_ui, owner), owner
+            )
 
     def _submit_translation_lane(self, batch: TranslationBatch, lane: str) -> None:
         variants = translate_clusters_coherent(
@@ -1231,29 +1388,22 @@ class LiveTranslatorPipeline:
         except Exception:
             return False
 
-    def trigger_f9_debug(self) -> None:
-        if not self._static_mode:
+    def _handle_f9(self) -> None:
+        if self._on_bug_report is not None and not self._static_mode:
             report_path = self._save_f9_bug_report()
-            self._paused = False
-            self._stats.paused = False
-            self._invalidate_translation()
-            self.request_full_scan()
             if report_path is not None:
                 self._toast_text = f"F9: Debug saved ({report_path.name})"
-                if self._on_bug_report is not None:
-                    try:
-                        self._on_bug_report(report_path)
-                    except Exception as exc:
-                        log.debug("on_bug_report callback failed: %s", exc)
+                try:
+                    self._on_bug_report(report_path)
+                except Exception as exc:
+                    log.debug("on_bug_report callback failed: %s", exc)
             else:
                 self._toast_text = "F9: Rescanning..."
             self._toast_until = time.perf_counter() + 3.5
             self._stats.status_text = self._toast_text
-        else:
-            self._paused = False
-            self._stats.paused = False
-            self.request_full_scan()
+        elif self._static_mode:
             self._stats.status_text = "Translating static screen..."
+        self.trigger_scan()
 
     def _handle_hotkeys(self) -> None:
         self._hotkeys.check_foreground_elevation()
@@ -1266,7 +1416,7 @@ class LiveTranslatorPipeline:
         if self._hotkeys.pressed(HotkeyPoller.VK_F8):
             self.set_paused(not self._paused)
         if self._hotkeys.pressed(HotkeyPoller.VK_F9):
-            self.trigger_f9_debug()
+            self._handle_f9()
         if self._hotkeys.pressed(HotkeyPoller.VK_F10):
             self._on_quit()
         if self._hotkeys.pressed(HotkeyPoller.VK_F11):
@@ -1653,9 +1803,9 @@ class LiveTranslatorPipeline:
                 for key in retries:
                     del self._retry_after[key]
             retry_due = bool(retries)
-            if not (forced or retry_due) and fid == last_fid:
+            caption_roi = self._check_subtitle_drafts(generation, fid, frame, "normal", now)
+            if not (forced or retry_due or caption_roi) and fid == last_fid:
                 continue
-            last_fid = fid
 
             gray, hp = _to_g320_hp(frame)
             active = self.tracker.get_snapshot()
@@ -1704,8 +1854,20 @@ class LiveTranslatorPipeline:
                         min(h, math.ceil((dy + dh) * h / 180) + 26),
                     )
                     full = now - last_full >= 1.05
+            if caption_roi is None and not self._sub_turbo.enabled and not full and now - last_scan >= 0.22:
+                subtitles = [sign.screen_quad for sign in active if sign.is_subtitle]
+                if subtitles:
+                    top = min(float(quad[:, 1].min()) for quad in subtitles)
+                    bottom = max(float(quad[:, 1].max()) for quad in subtitles)
+                    caption_roi = (round(0.12*w), max(0, round(top - 0.045*h)),
+                                   round(0.88*w), min(h, round(bottom + 0.082*h)))
+            if caption_roi is not None and not full:
+                roi_rect, roi_y = caption_roi, None
             if not full and roi_rect is None and roi_y is None:
+                if self._sub_turbo.enabled or not any(sign.is_subtitle for sign in active):
+                    last_fid = fid
                 continue
+            last_fid = fid
             if full or (roi_rect is not None and (roi_rect[2] - roi_rect[0]) * (roi_rect[3] - roi_rect[1]) > 0.54 * w * h):
                 roi_rect, roi_y = None, None
                 full = True
@@ -1722,7 +1884,7 @@ class LiveTranslatorPipeline:
                     last_hud_scan = now
                 lines = self.ocr.detect(
                     frame, fast_only=use_fast, roi_y=roi_y, roi_rect=roi_rect,
-                    skip_quads=locked if use_fast and not vanished and not roi_y else None,
+                    skip_quads=locked if use_fast and not vanished and not roi_y and caption_roi is None else None,
                     recover_small_text=recover_small,
                 )
                 clusters = cluster_lines_into_planes(lines, frame.shape[:2], self.config, frame_bgr=frame)
@@ -1761,6 +1923,7 @@ class LiveTranslatorPipeline:
         last_fid = -1
         last_band = None
         last_scan = float("-inf")
+        last_precision_fid = -1
         while not self._stop_event.is_set():
             self._new_turbo_frame.wait(0.045)
             self._new_turbo_frame.clear()
@@ -1776,7 +1939,7 @@ class LiveTranslatorPipeline:
 
             fid, frame = item
             if generation != self._generation:
-                last_band, last_fid = None, -1
+                last_band, last_fid, last_precision_fid = None, -1, -1
                 generation = self._generation
             if now - last_scan < (0.032 if hot else 0.15):
                 continue
@@ -1786,12 +1949,20 @@ class LiveTranslatorPipeline:
                 ]
                 for key in retries:
                     del self._retry_after[key]
-            if fid == last_fid and not retries:
+            precision = (
+                fid == last_fid and fid != last_precision_fid and now - last_scan >= 0.60
+                and not any(sign.is_subtitle for sign in self.tracker.get_snapshot())
+            )
+            caption_roi = self._check_subtitle_drafts(generation, fid, frame, "turbo", now)
+            if fid == last_fid and not retries and not precision and caption_roi is None:
                 continue
-            last_fid = fid
+            if precision:
+                last_precision_fid = fid
 
             h, w = frame.shape[:2]
             y0, y1 = (self._sub_turbo.band_y if hot else None) or (int(0.64 * h), int(0.94 * h))
+            if caption_roi is not None:
+                y0, y1 = min(y0, caption_roi[1]), max(y1, caption_roi[3])
             y0, y1 = max(0, min(h - 48, y0)), min(h, max(y0 + 48, y1))
             x0, x1 = round(0.12 * w), round(0.88 * w)
             band = cv2.cvtColor(cv2.resize(frame[y0:y1, x0:x1], (320, 96), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
@@ -1800,13 +1971,17 @@ class LiveTranslatorPipeline:
                 # Local tile scores detect a short word or single changing digit that
                 # contributes too few pixels to affect a whole-band percentile.
                 energy = diff.reshape(12, 8, 20, 16).mean(axis=(1, 3)).max()
-                if energy < 3.0 and now - last_scan < 0.65 and not retries:
+                # A small final glyph can fall below the motion threshold.
+                # Keep this frame eligible for OCR when the cooldown expires.
+                cooldown = 0.16 if hot else 0.65
+                if energy < 3.0 and now - last_scan < cooldown and not retries and not precision and caption_roi is None:
                     continue
 
+            last_fid = fid
             last_band, last_scan = band, now
             try:
                 t0 = time.perf_counter()
-                lines = self.ocr.detect_turbo_band(frame, (y0, y1))
+                lines = self.ocr.detect_turbo_band(frame, (y0, y1), precision=precision)
                 clusters = cluster_lines_into_planes(lines, frame.shape[:2], self.config, frame_bgr=frame)
                 if self._sub_turbo.mode == "auto":
                     clusters = [c for c in clusters if c.is_subtitle]

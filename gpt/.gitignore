@@ -1,4 +1,7 @@
 /ScreenTranslatorGPT.exe
+/ScreenTranslatorAR.exe
+/.ar-update*/
+/.ar-update.lock
 /_internal/
 /logs/
 /bug_reports/

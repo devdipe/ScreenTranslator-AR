@@ -59,7 +59,9 @@ class ObsSourceTests(unittest.TestCase):
 
             window._pipeline = capture = CaptureStub()
             window._running = True
-            source = window._start_obs_source()
+            idle_frame = np.full((120, 180, 3), (14, 140, 220), dtype=np.uint8)
+            with patch("screen_translator_alt.ui.ObsDesktopCapture", return_value=lambda: idle_frame):
+                source = window._start_obs_source()
             url = source.url()
             alpha_url = source.url(overlay_only=True)
             try:
@@ -102,11 +104,17 @@ class ObsSourceTests(unittest.TestCase):
                 address = urlsplit(url)
                 self.assertEqual(read(f"{address.scheme}://{address.netloc}/missing/game/frame")[0], 404)
                 window._running = False
-                self.assertEqual(read(url + "/frame")[0], 204)
+                status, _, payload = read(url + "/frame")
+                self.assertEqual(status, 200)
+                self.assertGreater(QImage.fromData(payload).pixelColor(2, 2).red(), 180)
+                self.assertEqual(read(alpha_url + "/frame")[0], 204)
                 window._obs_source.close()
                 window._obs_source = None
+                with patch("screen_translator_alt.ui.ObsDesktopCapture", return_value=lambda: idle_frame):
+                    window._resume_obs_source()
+                self.assertEqual(window._obs_source.url(), url)
+                self.assertEqual(read(url + "/frame")[0], 200)
                 window._running = True
-                self.assertEqual(window._start_obs_source().url(), url)
                 self.assertEqual(read(url + "/frame")[0], 200)
             finally:
                 if window._obs_source is not None:

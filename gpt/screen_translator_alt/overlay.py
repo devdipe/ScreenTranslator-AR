@@ -657,10 +657,9 @@ class InGameControlBar(QWidget):
     """Compact non-activating floating mode/action bar over the game (WS_EX_NOACTIVATE + WDA_EXCLUDEFROMCAPTURE)."""
 
     mode_toggled = Signal()
-    turbo_cycled = Signal()
     pause_toggled = Signal()
     region_clicked = Signal()
-    debug_clicked = Signal()
+    scan_clicked = Signal()
 
     def __init__(self, monitor_index: int = 0) -> None:
         super().__init__()
@@ -684,20 +683,18 @@ class InGameControlBar(QWidget):
         )
 
         self._btn_mode = QPushButton("⚡ Живой")
-        self._btn_turbo = QPushButton("🚀 Турбо: Авто")
         self._btn_pause = QPushButton("⏸ Пауза")
         self._btn_region = QPushButton("⌖ Зоны")
-        self._btn_debug = QPushButton("🐞 F9")
+        self._btn_scan = QPushButton("↻ Скан")
 
-        for btn in (self._btn_mode, self._btn_turbo, self._btn_pause, self._btn_region, self._btn_debug):
+        for btn in (self._btn_mode, self._btn_pause, self._btn_region, self._btn_scan):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             lay.addWidget(btn)
 
         self._btn_mode.clicked.connect(self.mode_toggled.emit)
-        self._btn_turbo.clicked.connect(self.turbo_cycled.emit)
         self._btn_pause.clicked.connect(self.pause_toggled.emit)
         self._btn_region.clicked.connect(self.region_clicked.emit)
-        self._btn_debug.clicked.connect(self.debug_clicked.emit)
+        self._btn_scan.clicked.connect(self.scan_clicked.emit)
 
         self.adjustSize()
         self.position_on_monitor(monitor_index)
@@ -713,10 +710,8 @@ class InGameControlBar(QWidget):
         y = g.y() + 12
         self.move(x, y)
 
-    def sync_labels(self, static_mode: bool, subtitle_mode: str, paused: bool) -> None:
+    def sync_labels(self, static_mode: bool, paused: bool) -> None:
         self._btn_mode.setText("📌 Статик" if static_mode else "⚡ Живой")
-        t_lbl = {"auto": "Авто", "always": "Всегда", "off": "Выкл"}.get(subtitle_mode, "Авто")
-        self._btn_turbo.setText(f"🚀 Турбо: {t_lbl}")
         self._btn_pause.setText("▶ Продолжить" if paused else "⏸ Пауза")
         self.adjustSize()
 

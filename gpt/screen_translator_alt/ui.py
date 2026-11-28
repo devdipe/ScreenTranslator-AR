@@ -4,6 +4,7 @@ import ctypes
 import logging
 import os
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import updater
 from .capture import list_monitors
 from .config import (
     AppConfig,
@@ -40,7 +42,7 @@ from .config import (
     load_user_settings,
     save_user_settings,
 )
-from .obs_source import ObsSource
+from .obs_source import ObsDesktopCapture, ObsSource
 from .overlay import ArOverlayWindow, InGameControlBar, StreamMirrorWindow
 from .pipeline import LiveTranslatorPipeline, PipelineStats
 from .translator import GoogleTranslatorService
@@ -535,6 +537,9 @@ class ScreenTranslatorWindow(QMainWindow):
     """Clean modern desktop control panel for ScreenTranslator AR."""
 
     _pipeline_ready = Signal(int, object, object)
+    _update_result = Signal(object, object)
+    _update_progress = Signal(int)
+    _update_staged = Signal(object, object)
 
     def __init__(self, initial_cfg: AppConfig) -> None:
         super().__init__()
@@ -543,7 +548,7 @@ class ScreenTranslatorWindow(QMainWindow):
 
         self._app_icon = build_app_icon()
         self.setWindowIcon(self._app_icon)
-        self.setWindowTitle("ScreenTranslator GPT")
+        self.setWindowTitle("ScreenTranslator AR")
         self.setMinimumWidth(490)
         self.resize(520, 690)
 
@@ -561,6 +566,10 @@ class ScreenTranslatorWindow(QMainWindow):
         self._latest_stats = PipelineStats()
         self._last_hist_snapshot: List[Tuple[str, str]] = []
         self._pipeline_ready.connect(self._on_pipeline_ready)
+        self._updating = False
+        self._update_result.connect(self._show_update_result)
+        self._update_progress.connect(self._show_download_progress)
+        self._update_staged.connect(self._install_staged_update)
 
         self._build_ui()
         self._build_tray()
@@ -592,14 +601,6 @@ class ScreenTranslatorWindow(QMainWindow):
                     pass
         if "blend_mode" in saved and saved["blend_mode"] in ("seamless", "contrast", "subtitle"):
             self._cfg.blend_mode = str(saved["blend_mode"])
-        if "smooth_transitions" in saved:
-            self._cfg.smooth_transitions = bool(saved["smooth_transitions"])
-        if "subtitle_mode" in saved and saved["subtitle_mode"] in ("auto", "always", "off"):
-            self._cfg.subtitle_mode = str(saved["subtitle_mode"])
-            self._cfg.subtitle_turbo = self._cfg.subtitle_mode != "off"
-        elif "subtitle_turbo" in saved:
-            self._cfg.subtitle_turbo = bool(saved["subtitle_turbo"])
-            self._cfg.subtitle_mode = "auto" if self._cfg.subtitle_turbo else "off"
         if "show_hud_bar" in saved:
             self._cfg.show_hud_bar = bool(saved["show_hud_bar"])
         if "patch_alpha" in saved:
@@ -627,9 +628,6 @@ class ScreenTranslatorWindow(QMainWindow):
                 "static_mode": self._cfg.static_mode,
                 "monitor_spec": mon_spec,
                 "blend_mode": self._cfg.blend_mode,
-                "smooth_transitions": self._cfg.smooth_transitions,
-                "subtitle_turbo": self._cfg.subtitle_turbo,
-                "subtitle_mode": self._cfg.subtitle_mode,
                 "show_hud_bar": self._cfg.show_hud_bar,
                 "patch_alpha": self._cfg.patch_alpha,
                 "font_scale": round(float(self._cfg.font_scale), 2),
@@ -654,7 +652,7 @@ class ScreenTranslatorWindow(QMainWindow):
         icon_lbl.setPixmap(self._app_icon.pixmap(34, 34))
         title_box = QVBoxLayout()
         title_box.setSpacing(1)
-        title_lbl = QLabel("ScreenTranslator GPT")
+        title_lbl = QLabel("ScreenTranslator AR")
         title_lbl.setObjectName("TitleLbl")
         self._status_lbl = QLabel("● Готов к запуску")
         self._status_lbl.setStyleSheet("font-size: 12px; color: #94A3B8; font-weight: 600;")
@@ -663,6 +661,15 @@ class ScreenTranslatorWindow(QMainWindow):
         hdr.addWidget(icon_lbl)
         hdr.addSpacing(8)
         hdr.addLayout(title_box, 1)
+
+        self._btn_update = QPushButton("Обновление")
+        self._btn_update.setEnabled(getattr(sys, "frozen", False))
+        self._btn_update.setToolTip(
+            f"Проверить релизы на GitHub. Текущая версия {updater.VERSION}"
+            if self._btn_update.isEnabled() else "Установка обновлений доступна в Windows-сборке."
+        )
+        self._btn_update.clicked.connect(self._check_updates)
+        hdr.addWidget(self._btn_update)
 
         tray_btn = QPushButton("В трей")
         tray_btn.setToolTip("Свернуть окно в системный трей")
@@ -761,16 +768,16 @@ class ScreenTranslatorWindow(QMainWindow):
         vc = QVBoxLayout(vis_card)
         vc.setContentsMargins(14, 12, 14, 12)
         vc.setSpacing(9)
-        sec3 = QLabel("Внешний вид и плавность")
+        sec3 = QLabel("Внешний вид")
         sec3.setObjectName("SectionLbl")
         vc.addWidget(sec3)
 
         style_row = QHBoxLayout()
         style_lbl = QLabel("Встраивание:")
         self._blend_combo = QComboBox()
+        self._blend_combo.addItem("💬 Тёмная полупрозрачная подложка", "subtitle")
         self._blend_combo.addItem("✨ Незаметное слияние (градиент + цвет оригинала)", "seamless")
         self._blend_combo.addItem("🔲 Высокий контраст", "contrast")
-        self._blend_combo.addItem("💬 Тёмная полупрозрачная подложка", "subtitle")
         self._blend_combo.currentIndexChanged.connect(self._on_visual_changed)
         style_row.addWidget(style_lbl)
         style_row.addWidget(self._blend_combo, 1)
@@ -799,20 +806,7 @@ class ScreenTranslatorWindow(QMainWindow):
         sliders_row.addLayout(font_col, 1)
         vc.addLayout(sliders_row)
 
-        sub_row = QHBoxLayout()
-        sub_lbl = QLabel("Субтитры:")
-        self._sub_mode_combo = QComboBox()
-        self._sub_mode_combo.addItem("⚡ Авто-турбо (сам ускоряет полосу снизу)", "auto")
-        self._sub_mode_combo.addItem("🚀 Всегда снизу (макс. скорость скана)", "always")
-        self._sub_mode_combo.addItem("🖥 Обычный (весь экран / 3D)", "off")
-        self._sub_mode_combo.currentIndexChanged.connect(self._on_visual_changed)
-        sub_row.addWidget(sub_lbl)
-        sub_row.addWidget(self._sub_mode_combo, 1)
-        vc.addLayout(sub_row)
-
         toggles_row = QHBoxLayout()
-        self._chk_smooth = QCheckBox("Плавные переходы")
-        self._chk_smooth.stateChanged.connect(self._on_visual_changed)
         self._chk_hud = QCheckBox("Панель сверху")
         self._chk_hud.stateChanged.connect(self._on_visual_changed)
         self._btn_stream = QPushButton("📺 OBS / Discord")
@@ -826,7 +820,6 @@ class ScreenTranslatorWindow(QMainWindow):
         discord_window = stream_menu.addAction("Окно Discord")
         discord_window.triggered.connect(self._open_stream_window)
         self._btn_stream.setMenu(stream_menu)
-        toggles_row.addWidget(self._chk_smooth)
         toggles_row.addWidget(self._chk_hud)
         toggles_row.addWidget(self._btn_stream)
         vc.addLayout(toggles_row)
@@ -933,19 +926,10 @@ class ScreenTranslatorWindow(QMainWindow):
         self._font_scale_slider.blockSignals(False)
         self._font_scale_lbl.setText(f"Размер текста: {int(round(float(self._cfg.font_scale) * 100.0))}%")
 
-        self._chk_smooth.blockSignals(True)
-        self._chk_smooth.setChecked(bool(self._cfg.smooth_transitions))
-        self._chk_smooth.blockSignals(False)
-
         self._chk_hud.blockSignals(True)
         self._chk_hud.setChecked(bool(self._cfg.show_hud_bar))
         self._chk_hud.blockSignals(False)
 
-        self._sub_mode_combo.blockSignals(True)
-        sidx = self._sub_mode_combo.findData(self._cfg.subtitle_mode)
-        if sidx >= 0:
-            self._sub_mode_combo.setCurrentIndex(sidx)
-        self._sub_mode_combo.blockSignals(False)
         self._refresh_store_badge()
         self._update_region_label()
 
@@ -966,7 +950,7 @@ class ScreenTranslatorWindow(QMainWindow):
 
     def _build_tray(self) -> None:
         self._tray = QSystemTrayIcon(self._app_icon, self)
-        self._tray.setToolTip("ScreenTranslator GPT")
+        self._tray.setToolTip("ScreenTranslator AR")
         menu = QMenu()
         act_show = QAction("Открыть панель настроек", self)
         act_show.triggered.connect(self._show_and_raise)
@@ -1037,13 +1021,10 @@ class ScreenTranslatorWindow(QMainWindow):
             self._pipeline.set_monitor_spec(spec)
 
     def _on_visual_changed(self) -> None:
-        self._cfg.blend_mode = str(self._blend_combo.currentData() or "seamless")
+        self._cfg.blend_mode = str(self._blend_combo.currentData() or "subtitle")
         self._cfg.patch_alpha = int(self._alpha_slider.value())
         self._cfg.font_scale = float(self._font_scale_slider.value()) / 100.0
-        self._cfg.smooth_transitions = self._chk_smooth.isChecked()
         self._cfg.show_hud_bar = self._chk_hud.isChecked()
-        self._cfg.subtitle_mode = str(self._sub_mode_combo.currentData() or "auto")
-        self._cfg.subtitle_turbo = self._cfg.subtitle_mode != "off"
         self._alpha_lbl.setText(f"Плотность фона: {round(self._cfg.patch_alpha * 100 / 255)}%")
         self._font_scale_lbl.setText(f"Размер текста: {self._font_scale_slider.value()}%")
         self._persist_settings()
@@ -1059,7 +1040,7 @@ class ScreenTranslatorWindow(QMainWindow):
         if self._in_game_bar is not None:
             if self._cfg.show_hud_bar:
                 self._in_game_bar.show()
-                self._in_game_bar.sync_labels(self._cfg.static_mode, self._cfg.subtitle_mode, self._paused)
+                self._in_game_bar.sync_labels(self._cfg.static_mode, self._paused)
             else:
                 self._in_game_bar.hide()
         if self._pipeline is not None:
@@ -1067,7 +1048,6 @@ class ScreenTranslatorWindow(QMainWindow):
                 blend_mode=self._cfg.blend_mode,
                 patch_alpha=self._cfg.patch_alpha,
                 font_scale=self._cfg.font_scale,
-                subtitle_mode=self._cfg.subtitle_mode,
             )
 
     def _start_region_select(self) -> None:
@@ -1121,22 +1101,10 @@ class ScreenTranslatorWindow(QMainWindow):
         if self._pipeline is not None:
             self._pipeline.apply_visual_settings(clear_region=True)
 
-    def _cycle_turbo_mode(self) -> None:
-        order = ["auto", "always", "off"]
-        cur = self._cfg.subtitle_mode if self._cfg.subtitle_mode in order else "auto"
-        nxt = order[(order.index(cur) + 1) % len(order)]
-        idx = self._sub_mode_combo.findData(nxt)
-        if idx >= 0:
-            self._sub_mode_combo.setCurrentIndex(idx)
-
     def _toggle_static_from_bar(self) -> None:
         self._set_static_mode(not self._cfg.static_mode)
         if self._in_game_bar is not None:
-            self._in_game_bar.sync_labels(self._cfg.static_mode, self._cfg.subtitle_mode, self._paused)
-
-    def _trigger_f9_from_bar(self) -> None:
-        if self._pipeline is not None:
-            self._pipeline.trigger_f9_debug()
+            self._in_game_bar.sync_labels(self._cfg.static_mode, self._paused)
 
     def _toggle_running(self) -> None:
         if self._running:
@@ -1177,7 +1145,7 @@ class ScreenTranslatorWindow(QMainWindow):
                     on_quit=self._on_hotkey_stop,
                     on_screenshot=overlay.push_screenshot_to_clipboard,
                     on_monitor_change=overlay.move_to_monitor,
-                    on_bug_report=overlay.prompt_bug_comment,
+                    on_bug_report=None if getattr(sys, "frozen", False) else overlay.prompt_bug_comment,
                     ignore_hwnd=ignore_hwnd,
                 )
                 self._pipeline_ready.emit(seq, pipeline, None)
@@ -1222,12 +1190,11 @@ class ScreenTranslatorWindow(QMainWindow):
         pipeline.start()
 
         bar = InGameControlBar(monitor_index=pipeline.capture.monitor_index)
-        bar.sync_labels(self._cfg.static_mode, self._cfg.subtitle_mode, False)
+        bar.sync_labels(self._cfg.static_mode, False)
         bar.mode_toggled.connect(self._toggle_static_from_bar)
-        bar.turbo_cycled.connect(self._cycle_turbo_mode)
         bar.pause_toggled.connect(self._toggle_pause)
         bar.region_clicked.connect(self._start_region_select)
-        bar.debug_clicked.connect(self._trigger_f9_from_bar)
+        bar.scan_clicked.connect(self._trigger_scan)
         if self._cfg.show_hud_bar:
             bar.show()
 
@@ -1299,7 +1266,7 @@ class ScreenTranslatorWindow(QMainWindow):
         self._pipeline.set_paused(self._paused)
         self._btn_pause.setText("▶ Продолжить (F8)" if self._paused else "⏸ Пауза (F8)")
         if self._in_game_bar is not None:
-            self._in_game_bar.sync_labels(self._cfg.static_mode, self._cfg.subtitle_mode, self._paused)
+            self._in_game_bar.sync_labels(self._cfg.static_mode, self._paused)
 
     def _trigger_scan(self) -> None:
         if self._pipeline is not None:
@@ -1384,13 +1351,79 @@ class ScreenTranslatorWindow(QMainWindow):
         except Exception:
             subprocess.Popen(["explorer", str(shots)])
 
+    def _set_update_status(self, working: bool, text: str = "Обновление") -> None:
+        self._updating = working
+        self._btn_update.setEnabled(not working)
+        self._btn_update.setText(text)
+
+    def _check_updates(self) -> None:
+        if self._updating or not getattr(sys, "frozen", False):
+            return
+        self._set_update_status(True, "Проверка…")
+
+        def check() -> None:
+            try:
+                self._update_result.emit(updater.find_update(), None)
+            except Exception as error:
+                self._update_result.emit(None, error)
+
+        threading.Thread(target=check, name="CheckRelease", daemon=True).start()
+
+    def _show_update_result(self, release: Optional[updater.Release], error: Optional[Exception]) -> None:
+        if error is not None:
+            self._set_update_status(False)
+            QMessageBox.warning(self, "Обновление", f"Не удалось проверить релизы на GitHub.\n{error}")
+            return
+        if release is None:
+            self._set_update_status(False)
+            QMessageBox.information(self, "Обновление", f"Установлена актуальная версия {updater.VERSION}.")
+            return
+        choice = QMessageBox.question(
+            self, "Обновление",
+            f"Доступна версия {release.version} ({release.size / 1024**2:.0f} МБ).\n"
+            "Скачать и установить? Приложение перезапустится после загрузки.",
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            self._set_update_status(False)
+            return
+        self._set_update_status(True, "Загрузка…")
+        root = Path(sys.executable).resolve().parent
+
+        def download() -> None:
+            try:
+                self._update_staged.emit(updater.stage_update(release, root, self._update_progress.emit), None)
+            except Exception as stage_error:
+                self._update_staged.emit(None, stage_error)
+
+        threading.Thread(target=download, name="DownloadRelease", daemon=True).start()
+
+    def _show_download_progress(self, percent: int) -> None:
+        self._btn_update.setText(f"Загрузка {percent}%" if percent < 99 else "Проверка ZIP…")
+
+    def _install_staged_update(self, stage: Optional[Path], error: Optional[Exception]) -> None:
+        if error is not None or stage is None:
+            self._set_update_status(False)
+            QMessageBox.warning(self, "Обновление", f"Не удалось подготовить обновление.\n{error}")
+            return
+        try:
+            updater.launch_installer(stage, Path(sys.executable).resolve(), self._running or self._starting)
+        except Exception as install_error:
+            self._set_update_status(False)
+            QMessageBox.warning(self, "Обновление", f"Не удалось запустить установку.\n{install_error}")
+            return
+        self._set_update_status(False)
+        self._quit_app()
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
         # Closing window hides to tray if tray is available and translation is running; otherwise exits cleanly
+        if self._updating:
+            event.ignore()
+            return
         if self._running and QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
             self.hide()
             self._tray.showMessage(
-                "ScreenTranslator GPT",
+                "ScreenTranslator AR",
                 "Работает в фоновом режиме в трее. Двойной клик по значку откроет настройки.",
                 QSystemTrayIcon.MessageIcon.Information,
                 2500,
@@ -1407,7 +1440,10 @@ class ScreenTranslatorWindow(QMainWindow):
 
     def _start_obs_source(self) -> ObsSource:
         if self._obs_source is None:
-            self._obs_source = ObsSource(self._fetch_stream_frame, self._obs_settings_path)
+            self._obs_source = ObsSource(
+                self._fetch_stream_frame, self._obs_settings_path,
+                idle_capture=ObsDesktopCapture(lambda: self._cfg.monitor_index),
+            )
         return self._obs_source
 
     def _resume_obs_source(self) -> None:
@@ -1442,6 +1478,8 @@ class ScreenTranslatorWindow(QMainWindow):
         self._stream_win.activateWindow()
 
     def _quit_app(self) -> None:
+        if self._updating:
+            return
         self._persist_settings()
         if self._obs_source is not None:
             self._obs_source.close()

@@ -9,12 +9,15 @@ import logging
 from pathlib import Path
 from secrets import token_urlsafe
 import threading
+import time
 from typing import Callable, Sequence
 
+import mss
 import numpy as np
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, Qt
 from PySide6.QtGui import QImage, QPainter, QPolygonF, QTransform
 
+from .capture import list_monitors
 from .tracker import TrackedSign
 
 log = logging.getLogger(__name__)
@@ -37,9 +40,15 @@ const statusPanel = document.getElementById('status');
 const gameMode = location.pathname.endsWith('/game');
 statusPanel.hidden = !gameMode;
 let version = '';
+let lastFrameAt = -Infinity;
 function clearFrame() {
     if (version) painter.clearRect(0, 0, canvas.width, canvas.height);
     version = '';
+}
+function reportMissingFrame() {
+    if (gameMode && performance.now() - lastFrameAt < 1250) return;
+    clearFrame();
+    statusPanel.hidden = !gameMode;
 }
 async function nextFrame() {
     const started = performance.now();
@@ -50,10 +59,11 @@ async function nextFrame() {
             headers: version ? {'If-None-Match': version} : {},
         });
         if (response.status === 204) {
-            clearFrame();
-            statusPanel.hidden = !gameMode;
-            delay = 200;
-        } else if (response.status !== 304) {
+            reportMissingFrame();
+            delay = 125;
+        } else if (response.status === 304) {
+            lastFrameAt = performance.now();
+        } else {
             if (!response.ok) throw new Error('Frame unavailable');
             const bitmap = await createImageBitmap(await response.blob());
             if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
@@ -64,12 +74,12 @@ async function nextFrame() {
             painter.drawImage(bitmap, 0, 0);
             bitmap.close();
             version = response.headers.get('ETag') || '';
+            lastFrameAt = performance.now();
             statusPanel.hidden = true;
         }
     } catch (_) {
-        clearFrame();
-        statusPanel.hidden = !gameMode;
-        delay = 300;
+        reportMissingFrame();
+        delay = 125;
     }
     setTimeout(nextFrame, Math.max(1, delay - (performance.now() - started)));
 }
@@ -128,6 +138,31 @@ def _draw_frame(frame: np.ndarray, signs: Sequence[TrackedSign], overlay_only: b
     return bytes(buffer.data())
 
 
+class ObsDesktopCapture:
+    """Capture the selected desktop on demand while translation is stopped."""
+
+    def __init__(self, monitor_index: Callable[[], int]) -> None:
+        self._monitor_index = monitor_index
+        self._last_frame: np.ndarray | None = None
+        self._retry_at = 0.0
+
+    def __call__(self) -> np.ndarray | None:
+        now = time.perf_counter()
+        if now < self._retry_at:
+            return self._last_frame
+        self._retry_at = now + 1.0 / 24
+        try:
+            monitors = list_monitors()
+            monitor = monitors[min(max(0, self._monitor_index()), len(monitors) - 1)]
+            with mss.MSS() as capture:
+                raw = np.asarray(capture.grab((monitor.left, monitor.top, monitor.right, monitor.bottom)))
+                self._last_frame = raw[:, :, :3].copy()
+        except (OSError, IndexError, mss.exception.ScreenShotError):
+            self._last_frame = None
+            self._retry_at = now + 0.5
+        return self._last_frame
+
+
 class ObsSource:
     """Serve requested frames on loopback independently of any QWidget."""
 
@@ -135,8 +170,11 @@ class ObsSource:
         self,
         fetch_frame: Callable[[], tuple[np.ndarray | None, Sequence[TrackedSign]]],
         settings_path: Path,
+        *,
+        idle_capture: Callable[[], np.ndarray | None] | None = None,
     ) -> None:
         self._fetch_frame = fetch_frame
+        self._idle_capture = idle_capture
         self._token = token_urlsafe(24)
         port = 0
         try:
@@ -240,6 +278,8 @@ class ObsSource:
             if self._closed:
                 return None
             frame, signs = self._fetch_frame()
+            if frame is None and mode == "game" and self._idle_capture is not None:
+                frame = self._idle_capture()
             if frame is None or (mode == "overlay" and not signs):
                 self._cached.pop(mode, None)
                 return None

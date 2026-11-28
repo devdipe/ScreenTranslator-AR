@@ -1,13 +1,16 @@
 
 """Regression tests for text stability and reading order."""
 
+import threading
 import unittest
 from unittest.mock import patch
 
 from test_replay import WIDTH, HEIGHT, scene, quad_and_overlay, np, cv2
 from screen_translator_alt.config import AppConfig
 from screen_translator_alt.ocr_engine import OcrLine, cluster_lines_into_planes
-from screen_translator_alt.pipeline import _ordered_cached_translations, translate_clusters_coherent
+from screen_translator_alt.pipeline import (
+    LiveTranslatorPipeline, TranslationBatch, _ordered_cached_translations, translate_clusters_coherent,
+)
 from screen_translator_alt.renderer import SignRenderer
 from screen_translator_alt.tracker import PerspectiveTracker
 
@@ -172,6 +175,93 @@ class OverlayStabilityTests(unittest.TestCase):
                 return ["Ты готова?", queries[1]]
 
         self.assertEqual(translate_clusters_coherent([subtitle], Translator()), [None])
+
+    def test_inexact_fragment_cannot_overlay_complete_visible_caption(self):
+        text = "Check the bridge for damage"
+        frame = scene(text)
+        tracker = PerspectiveTracker(self.cfg, (WIDTH, HEIGHT))
+        full, rgba = quad_and_overlay(frame, text, self.cfg, box(380, 598, 520, 45))
+        fragment, small = quad_and_overlay(frame, "Exit", self.cfg, box(523, 603, 110, 34))
+        self.assertTrue(full.is_subtitle)
+        self.assertFalse(fragment.is_subtitle)
+        fid, _ = tracker.push_frame_and_update(frame)
+        tracker.apply_ocr_updates(fid, frame, [(full, rgba, None)], owner="turbo")
+
+        fid, _ = tracker.push_frame_and_update(frame)
+        self.assertEqual(tracker.reconcile_ocr_and_plan(fid, frame, [fragment], owner="normal"), [])
+        tracker.apply_ocr_updates(fid, frame, [(fragment, small, None)], owner="normal")
+        sign, = tracker.get_snapshot()
+        self.assertIs(sign.overlay_rgba, rgba)
+
+    def test_dialogue_uses_both_rows_despite_tiny_previous_font(self):
+        cfg = AppConfig(source_lang="ja", target_lang="ru", blend_mode="subtitle")
+        lines = [
+            OcrLine(box(411, 592, 458, 28), "それは、とても長い物語だった。", 1.0),
+            OcrLine(box(379, 628, 522, 28), "また話す機会があるとは思わなかった。", 1.0),
+        ]
+        subtitle, = cluster_lines_into_planes(lines, (HEIGHT, WIDTH), cfg)
+        self.assertTrue(subtitle.is_subtitle)
+        subtitle.is_paragraph = True
+        subtitle.rendered_font_scr_px = 8
+        words = [
+            "Это была очень длинная история, которую я помнила много лет.",
+            "Мне казалось, что мы больше никогда к ней не вернёмся.",
+        ]
+        SignRenderer(cfg).render_sign_rgba(scene(), subtitle, words)
+        self.assertGreaterEqual(subtitle.rendered_font_scr_px, 11)
+        self.assertEqual(len(subtitle.rendered_text_lines), 2)
+        self.assertEqual(" ".join(subtitle.rendered_text_lines), " ".join(words))
+
+    def test_typewriter_releases_latest_complete_line_and_ignores_its_early_reply(self):
+        live = LiveTranslatorPipeline.__new__(LiveTranslatorPipeline)
+        live._apply_lock = threading.Lock()
+        live._stop_event = threading.Event()
+        live._generation = 0
+        live._static_mode = live._paused = False
+        live._subtitle_drafts = []
+        frame = scene()
+        updated = frame.copy()
+        self.cfg.source_lang = "ja"
+
+        def candidate(text, width):
+            return cluster_lines_into_planes(
+                [OcrLine(box(640 - width * 0.5, 600, width, 24), text, 1.0)],
+                frame.shape[:2], self.cfg,
+            )[0]
+
+        prefix = candidate("橋の向こう", 115)
+        full = candidate("橋の向こうで、待っていてください。", 355)
+        self.assertTrue(prefix.is_subtitle)
+        draft = TranslationBatch(0, 1, frame, [(prefix, None)], "normal")
+        final = TranslationBatch(0, 2, updated, [(full, None)], "turbo")
+        with patch("screen_translator_alt.pipeline.time.perf_counter") as clock, \
+                patch.object(live, "_submit_translation_lane") as submitted:
+            clock.return_value = 10.0
+            self.assertIsNone(live._stage_subtitle(draft, "normal", draft.pending[0]))
+            clock.return_value = 10.14
+            self.assertIsNone(live._stage_subtitle(final, "turbo", final.pending[0]))
+            self.assertTrue(live._subtitle_superseded(draft, prefix))
+            live._check_subtitle_drafts(0, 2, updated, "turbo", 10.20)
+            submitted.assert_not_called()
+            live._check_subtitle_drafts(0, 2, updated, "turbo", 10.45)
+            self.assertEqual(submitted.call_count, 1)
+            self.assertIs(submitted.call_args.args[0].pending[0][0], full)
+            live._check_subtitle_drafts(0, 2, updated, "turbo", 10.60)
+            self.assertEqual(submitted.call_count, 1)
+
+    def test_final_punctuation_is_a_real_caption_revision(self):
+        prefix = "Check the bridge for damage"
+        complete = prefix + "!"
+        tracker = PerspectiveTracker(self.cfg, (WIDTH, HEIGHT))
+        old_frame, new_frame = scene(prefix), scene(complete)
+        old, image = quad_and_overlay(old_frame, prefix, self.cfg, box(380, 598, 520, 45))
+        final, _ = quad_and_overlay(new_frame, complete, self.cfg, box(379, 598, 523, 45))
+        fid, _ = tracker.push_frame_and_update(old_frame)
+        tracker.apply_ocr_updates(fid, old_frame, [(old, image, None)], owner="turbo")
+        sign, = tracker.get_snapshot()
+        fid, _ = tracker.push_frame_and_update(new_frame)
+        self.assertEqual(tracker.reconcile_ocr_and_plan(fid, new_frame, [final], owner="turbo"),
+                         [(final, sign.sign_id)])
 
     def test_reading_order_and_coherent_paragraph(self):
         frame = scene()

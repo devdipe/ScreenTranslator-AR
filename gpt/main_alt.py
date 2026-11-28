@@ -83,12 +83,12 @@ def main() -> int:
         return 0
 
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ScreenTranslatorGPT.Desktop.1")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ScreenTranslatorAR.Desktop.1")
     except Exception:
         pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("ScreenTranslator GPT")
+    app.setApplicationName("ScreenTranslator AR")
     app.setFont(QFont("Segoe UI", 10))
 
     if args.check_runtime is not None:
@@ -104,14 +104,16 @@ def main() -> int:
         return app.exec()
 
     overlay = ArOverlayWindow(monitor_index=cfg.monitor_index)
-    overlay.set_visual_options(show_hud_bar=cfg.show_hud_bar)
+    overlay.set_visual_options(
+        smooth_transitions=cfg.smooth_transitions, show_hud_bar=cfg.show_hud_bar,
+    )
     pipeline = LiveTranslatorPipeline(
         config=cfg,
         on_update=overlay.push_update,
         on_quit=app.quit,
         on_screenshot=overlay.push_screenshot_to_clipboard,
         on_monitor_change=overlay.move_to_monitor,
-        on_bug_report=overlay.prompt_bug_comment,
+        on_bug_report=None if getattr(sys, "frozen", False) else overlay.prompt_bug_comment,
         ignore_hwnd=int(overlay.winId()),
     )
     overlay.move_to_monitor(pipeline.capture.monitor_index, pipeline.capture.current_monitor)

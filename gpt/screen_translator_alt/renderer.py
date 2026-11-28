@@ -378,7 +378,7 @@ class SignRenderer:
                 prefix = complete
         return prefix.rstrip(" ,;:") + "…"
 
-    def _fit_paragraph(self, draw, texts, specs, scale: float, inset: int, hint: int):
+    def _fit_paragraph(self, draw, texts, specs, scale: float, inset: int, hint: int, *, subtitle: bool = False):
         text = " ".join(value.strip() for value in texts if value.strip())
         words = text.split()
         separator = " "
@@ -386,9 +386,10 @@ class SignRenderer:
             words, separator = list(text), ""
         widths = [max(1, spec[2] - spec[0] - 2 * inset) for spec in specs]
         min_height = min(spec[3] - spec[1] for spec in specs)
-        font_min = max(6, int(round(8.0 * scale)))
+        minimum = max(11.0 * scale, 0.47 * min_height) if subtitle else 8.0 * scale
+        font_min = max(6, min(120, int(round(minimum))))
         font_max = min(148, max(font_min, int(round(min_height * 0.66 * self.config.font_scale))))
-        if hint:
+        if hint and (not subtitle or hint >= 0.78 * font_max):
             font_max = max(font_min, min(hint, font_max))
 
         def fill_rows(font, fit_tail: bool):
@@ -396,7 +397,9 @@ class SignRenderer:
             rows = []
             for row, width in enumerate(widths):
                 start = index
-                while index < len(words):
+                reserve = len(widths) - row - 1 if subtitle and len(words) >= 2 * len(widths) else 0
+                limit = len(words) - reserve
+                while index < limit:
                     candidate = separator.join(words[start:index + 1])
                     x0, _, x1, _ = draw.textbbox((0, 0), candidate, font=font)
                     if x1 - x0 > width:
@@ -413,6 +416,10 @@ class SignRenderer:
 
         for size in range(font_max, font_min - 1, -1):
             font = self._get_font(size)
+            if subtitle and len(texts) == len(widths) and all(texts) and all(
+                draw.textlength(value, font=font) <= width for value, width in zip(texts, widths)
+            ):
+                return [([value], font, size) for value in texts]
             rows = fill_rows(font, False)
             if rows is not None:
                 return [([row], font, size) for row in rows]
@@ -536,7 +543,9 @@ class SignRenderer:
             )
 
         if is_paragraph:
-            planned = self._fit_paragraph(draw, valid_texts, patch_specs, tex_scale, inset, hint_canon_px)
+            planned = self._fit_paragraph(
+                draw, valid_texts, patch_specs, tex_scale, inset, hint_canon_px, subtitle=cluster.is_subtitle
+            )
         elif len(patch_specs) >= 2:
             bhs = [max(8, p[3] - p[1]) for p in patch_specs]
             if max(bhs) / max(1.0, float(min(bhs))) <= 1.48:

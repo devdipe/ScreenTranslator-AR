@@ -181,6 +181,7 @@ class SignCluster:
     is_paragraph: bool = False
     rendered_text_lines: Tuple[str, ...] = ()
     is_subtitle: bool = False
+    is_speaker: bool = False
 
     @property
     def signature(self) -> str:
@@ -847,7 +848,7 @@ class OcrEngine:
         return mapped
 
     def detect_turbo_band(
-        self, frame_bgr: np.ndarray, roi_y: Tuple[int, int]
+        self, frame_bgr: np.ndarray, roi_y: Tuple[int, int], *, precision: bool = False,
     ) -> List[OcrLine]:
         """Lock-free ultra-fast subtitle band OCR using dedicated _turbo_ocr (runs in parallel with Normal Mode)."""
         fh, fw = frame_bgr.shape[:2]
@@ -867,8 +868,9 @@ class OcrEngine:
         dh, dw = det_bgr.shape[:2]
         max_side = max(dh, dw)
         scale = 1.0
-        if max_side > 512:
-            scale = 512.0 / float(max_side)
+        side_limit = 768 if precision else 512
+        if max_side > side_limit:
+            scale = side_limit / float(max_side)
             inp = cv2.resize(
                 det_bgr,
                 (int(round(dw * scale)), int(round(dh * scale))),
@@ -1036,7 +1038,10 @@ class OcrEngine:
                         pass
 
         merged = _merge_horizontal_ocr_lines(lines_out, frame_bgr=work)
-        return self._finalize_detected_lines(work, merged, fast_only=True)
+        cleaned = self._finalize_detected_lines(work, merged, fast_only=True)
+        return self._recover_dialogue_rows(
+            work, cleaned, lambda: turbo_eng if self._active_rec_profile == "default" else self._get_rec_engine()
+        )
 
     def detect(
         self,
@@ -1124,7 +1129,92 @@ class OcrEngine:
             and self.config.source_lang.lower() in ("ja", "ko", "zh-cn", "zh-tw")
         ):
             lines = self._recover_small_hud(work_full, lines)
+        if not include_regs and not mask_quads:
+            lines = self._recover_dialogue_rows(work_full, lines, self._get_rec_engine)
         return lines
+
+    def _recover_dialogue_rows(self, frame: np.ndarray, lines: List[OcrLine], get_recognizer) -> List[OcrLine]:
+        """Re-read a centered dialogue row when the detector only saw pieces of it."""
+        if self.config.source_lang.lower() not in ("ja", "ko", "zh-cn", "zh-tw"):
+            return lines
+        h, w = frame.shape[:2]
+        middle = w * 0.5
+        candidates = sorted(
+            (
+                (float(line.center[1]), index) for index, line in enumerate(lines)
+                if 0.72 * h <= line.center[1] <= 0.935 * h
+                and 0.30 * w <= line.center[0] <= 0.70 * w
+                and line.height <= 0.063 * h and abs(line.angle_rad) <= 0.19
+                and _cjk_length(line.text) >= 2
+            ),
+        )
+        rows: List[List[int]] = []
+        for y, index in candidates:
+            if not rows or abs(y - float(lines[rows[-1][0]].center[1])) > 0.014 * h:
+                rows.append([])
+            rows[-1].append(index)
+
+        crops = []
+        plans = []
+        for indices in rows:
+            strongest = max((lines[i] for i in indices), key=lambda line: _cjk_length(line.text))
+            length = _cjk_length(strongest.text)
+            clipped_start = self.config.source_lang.lower() == "ja" and _clipped_japanese_start(strongest.text)
+            if len(indices) == 1 and not clipped_start and (
+                abs(float(strongest.center[0]) - middle) <= max(8.0, 0.0075 * w)
+                or not (_is_subtitle_line(strongest, (h, w)) or length >= 7)
+            ):
+                continue
+            cy = float(np.median([lines[i].center[1] for i in indices]))
+            half_height = 0.019 * h
+            y0, y1 = max(0, round(cy - half_height)), min(h, round(cy + half_height))
+            x0, x1 = round(0.23 * w), round(0.77 * w)
+            band = frame[y0:y1, x0:x1]
+            if min(band.shape[:2]) < 9:
+                continue
+            gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+            stroke = cv2.subtract(gray, cv2.erode(gray, np.ones((5, 5), np.uint8)))
+            dark, light = band.min(axis=2), band.max(axis=2)
+            mask = np.uint8((dark >= 135) & (light - dark <= 65) & (stroke >= 58))
+            _, _, components, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            columns = np.zeros(x1 - x0, dtype=bool)
+            for x, y, cw, ch, area in components[1:]:
+                if 3 <= ch <= 0.024 * h and 2 <= cw <= 0.036 * h and area >= 8 and y > 0 and y + ch < len(mask):
+                    columns[x:x+cw] = True
+            ink = np.flatnonzero(columns)
+            if len(ink) < 14:
+                continue
+            runs = np.split(ink, np.flatnonzero(np.diff(ink) > max(12, round(0.023 * h))) + 1)
+            main = min(runs, key=lambda run: abs((run[0] + run[-1])*0.5 + x0 - middle) - 0.5 * len(run))
+            if len(main) < 14:
+                continue
+            left = max(x0, min(round(min(lines[i].quad[:, 0].min() for i in indices)), x0 + int(main[0]) - 7))
+            right = min(x1, max(round(max(lines[i].quad[:, 0].max() for i in indices)), x0 + int(main[-1]) + 8))
+            if right-left < 2.0 * (y1-y0) or abs((left+right)*0.5 - middle) > 0.046*w:
+                continue
+            crops.append(cv2.cvtColor(frame[y0:y1, left:right], cv2.COLOR_BGR2RGB))
+            plans.append((indices, length, clipped_start,
+                          np.float32([[left, y0], [right, y0], [right, y1], [left, y1]])))
+
+        if not crops:
+            return lines
+        try:
+            result = get_recognizer().recognize_txt(crops)
+        except Exception:
+            log.debug("Dialogue row recognition failed", exc_info=True)
+            return lines
+
+        replacements = {}
+        removed = set()
+        for (indices, original_length, clipped_start, quad), value, score in zip(
+            plans, getattr(result, "txts", ()) or (), getattr(result, "scores", ()) or (),
+        ):
+            text = _clean_ocr_text(str(value))
+            min_length = original_length - 1 if clipped_start and not _clipped_japanese_start(text) else original_length + 2
+            if score >= 0.83 and _cjk_length(text) >= max(5, min_length):
+                replacements[indices[0]] = OcrLine(quad, text, float(score))
+                removed.update(indices[1:])
+        return [replacements.get(i, line) for i, line in enumerate(lines) if i not in removed]
 
     def _recover_small_hud(self, work_bgr: np.ndarray, lines: List[OcrLine]) -> List[OcrLine]:
         h, w = work_bgr.shape[:2]
@@ -1906,6 +1996,17 @@ def _split_multiline_detector_quads(
     return out
 
 
+def _cjk_length(text: str) -> int:
+    return sum("\u3040" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af" for ch in text)
+
+
+def _clipped_japanese_start(text: str) -> bool:
+    if _cjk_length(text) < 5:
+        return False
+    return bool(re.match(r"^(?:[、。，]|[^\w\u3040-\u9fff][^\u3040-\u9fff]{0,9}(?=[\u3040-\u9fff]))", text.strip())
+                and not text.lstrip().startswith(("(", "（", "「", "『", "〈", "《", "…")))
+
+
 def _is_subtitle_line(line: OcrLine, frame_shape: Tuple[int, int]) -> bool:
     h, w = frame_shape
     cx, cy = line.center
@@ -1914,7 +2015,7 @@ def _is_subtitle_line(line: OcrLine, frame_shape: Tuple[int, int]) -> bool:
     if cy < 0.73 * h and not 0.37 * w <= cx <= 0.63 * w:
         return False
     text = line.text.strip()
-    cjk = sum("\u3040" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af" for ch in text)
+    cjk = _cjk_length(text)
     left, right = line.quad[3] - line.quad[0], line.quad[2] - line.quad[1]
     if (
         abs(line.angle_rad) > math.radians(5.5 if cjk >= 3 else 2.8)
@@ -1924,6 +2025,8 @@ def _is_subtitle_line(line: OcrLine, frame_shape: Tuple[int, int]) -> bool:
     # A large, short speaker name and a line of dialogue often share a center.
     return (
         (cjk >= 6 and line.width >= 3.2 * line.height)
+        or (2 <= cjk < 6 and line.width >= 1.48 * line.height and line.height <= 0.042 * h
+            and cy >= 0.80 * h and 0.45 * w <= cx <= 0.55 * w)
         or (cjk >= 2 and text[-1:] in "。！？…!?." and line.width >= 1.5 * line.height
             and 0.42 * w <= cx <= 0.58 * w)
         or (len(text.split()) >= 3 and line.width >= 4.5 * line.height)
@@ -2252,6 +2355,14 @@ def _lines_belong_together(
     if subtitle_a and subtitle_b:
         center_dx, center_dy = np.abs(a.center - b.center)
         x_overlap = min(ax1, bx1) - max(ax0, bx0)
+        upper, lower = (a, b) if ay0 <= by0 else (b, a)
+        label = upper.text.strip()
+        if (
+            center_dy >= 1.45 * min(ha, hb) and center_dx <= avg_h
+            and 2 <= len(label) <= 11 and upper.width <= 0.61 * lower.width
+            and not any(mark in label for mark in "、。！？…,.?!")
+        ):
+            return False
         if (
             h_ratio <= 2.05 and 0.75 * min(ha, hb) <= center_dy <= 2.65 * min(ha, hb)
             and center_dx <= 1.15 * avg_h and x_overlap >= 0.67 * min(ax1 - ax0, bx1 - bx0)
@@ -2571,6 +2682,27 @@ def cluster_lines_into_planes(
         screen_quad[:, 0] = np.clip(screen_quad[:, 0], 0.0, float(frame_w))
         screen_quad[:, 1] = np.clip(screen_quad[:, 1], 0.0, float(frame_h))
 
+        is_subtitle = all(_is_subtitle_line(line, frame_shape) for line in group)
+        speaker = False
+        if len(group) == 1 and cfg.source_lang.lower() in ("ja", "ko", "zh-cn", "zh-tw"):
+            candidate = group[0]
+            text = candidate.text.strip()
+            x, y = candidate.center
+            speaker = (
+                0.40 * frame_w <= x <= 0.60 * frame_w and len(text) <= 11
+                and _cjk_length(text) >= 2 and not any(mark in text for mark in "、。！？…,.?!")
+                and any(
+                    is_caption and 0.041 * frame_h <= float(line.center[1]) - y <= 0.089 * frame_h
+                    and abs(float(line.center[0]) - x) <= 0.065 * frame_w
+                    and candidate.height >= 0.90 * line.height
+                    for line, is_caption in zip(lines, subtitle_lines)
+                )
+            )
+        if is_subtitle and not speaker and cfg.source_lang.lower() in ("ja", "zh-cn", "zh-tw"):
+            group = [
+                OcrLine(line.quad, re.sub(r"(?<=[\u3040-\u9fff])\s+(?=[\u3040-\u9fff])", "", line.text), line.confidence)
+                for line in group
+            ]
         source_q = group[0].quad if len(group) == 1 else screen_quad
         top, bottom = source_q[1] - source_q[0], source_q[2] - source_q[3]
         left, right = source_q[3] - source_q[0], source_q[2] - source_q[1]
@@ -2579,7 +2711,7 @@ def cluster_lines_into_planes(
             and max(abs(float(left[0])), abs(float(right[0]))) <= max(1.0, raw_h * 0.07)
             and abs(float(left[1] - right[1])) <= max(1.0, raw_h * 0.035)
         )
-        if axis_aligned:
+        if axis_aligned or speaker:
             qx0 = float(np.min(screen_quad[:, 0]))
             qy0 = float(np.min(screen_quad[:, 1]))
             qx1 = float(np.max(screen_quad[:, 0]))
@@ -2642,7 +2774,8 @@ def cluster_lines_into_planes(
                 canon_quad=canon_quad,
                 H_init=H_init,
                 line_canon_quads=line_canon_quads,
-                is_subtitle=all(_is_subtitle_line(line, frame_shape) for line in group),
+                is_subtitle=is_subtitle and not speaker,
+                is_speaker=speaker,
             )
         )
 

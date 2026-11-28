@@ -23,7 +23,7 @@ def check_runtime(report_path: Path) -> int:
     report = {"ok": False}
     try:
         main_window = ScreenTranslatorWindow(cfg)
-        assert main_window.windowTitle() == "ScreenTranslator GPT"
+        assert main_window.windowTitle() == "ScreenTranslator AR"
         frame = Image.new("RGB", (960, 540), (25, 34, 46))
         phrase = "北の門は開いている"
         font = ImageFont.truetype(font_for_lang("ja"), 33)

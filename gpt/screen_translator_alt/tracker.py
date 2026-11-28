@@ -75,6 +75,7 @@ class TrackedSign:
     anchor_quad: Optional[np.ndarray] = None
     is_flat_ui: bool = False
     is_subtitle: bool = False
+    is_speaker: bool = False
     source_rows: Tuple[Tuple[np.ndarray, np.ndarray], ...] = ()
     vanish_streak: int = 0
     glyph_mask: Optional[np.ndarray] = None
@@ -449,6 +450,16 @@ class PerspectiveTracker:
     def _retain_flat_reading(
         self, existing: TrackedSign, probe: TrackedSign, gray: np.ndarray,
     ) -> bool:
+        if existing.is_speaker and not probe.is_subtitle:
+            overlap = _quad_containment_ratio(probe.screen_quad, existing.screen_quad)
+            if overlap >= 0.57 and self._source_rows_agree(existing, gray, 0.49):
+                return True
+        if existing.is_subtitle and not probe.is_subtitle:
+            if (
+                any(_quad_containment_ratio(probe.screen_quad, row) >= 0.48 for row, _ in existing.source_rows)
+                and self._source_rows_agree(existing, gray, 0.51)
+            ):
+                return True
         if not self._same_flat_slot(existing, probe) or probe.line_count > existing.line_count:
             return False
         if existing.is_subtitle and probe.line_count < existing.line_count:
@@ -464,8 +475,10 @@ class PerspectiveTracker:
         ):
             return False  # The suffix-specific pixel check decides whether this is a real deletion.
         extends_text = (
-            len(new) >= len(old) + 2 and new.startswith(old)
-            and probe.init_scr_w >= existing.init_scr_w + 7.0
+            (existing.is_subtitle and _text_identity(probe.signature).startswith(_text_identity(existing.signature))
+             and len(_text_identity(probe.signature)) > len(_text_identity(existing.signature)))
+            or (len(new) >= len(old) + 2 and new.startswith(old)
+                and probe.init_scr_w >= existing.init_scr_w + 7.0)
         )
         return not extends_text and self._source_rows_agree(existing, gray, 0.61)
 
@@ -477,7 +490,7 @@ class PerspectiveTracker:
                 norm = float(np.linalg.norm(hp))
                 if norm >= 10.0:
                     ncc = abs(float(np.sum(sign.ref_thumb * hp)) / norm)
-            if ncc >= (0.73 if sign.line_count > 1 and sign.source_rows else 0.46):
+            if ncc >= (0.73 if (sign.is_subtitle or sign.is_speaker) and sign.source_rows else 0.46):
                 self._confirm_visible(sign, now)
                 return
             if sign.x_seg_active_cols >= 4:
@@ -487,7 +500,7 @@ class PerspectiveTracker:
                 ink = sign.glyph_mask != 0
                 agreement = float((hp[ink] * sign.glyph_mask[ink] >= 8.0).mean())
             if (
-                (sign.line_count == 1 and (
+                (sign.line_count == 1 and not (sign.is_subtitle or sign.is_speaker) and (
                     (ncc >= 0.26 and columns >= 0.27 and agreement >= 0.16)
                     or (agreement >= 0.55 and columns >= 0.34)
                 ))
@@ -1748,7 +1761,7 @@ class PerspectiveTracker:
         ang_deg = abs(math.degrees(math.atan2(float(u_vec[1]), max(1.0, float(u_vec[0])))))
         bottom_w = float(np.linalg.norm(cluster.screen_quad[2] - cluster.screen_quad[3]))
         side_delta = (cluster.screen_quad[3] - cluster.screen_quad[0]) - (cluster.screen_quad[2] - cluster.screen_quad[1])
-        is_flat_ui = cluster.is_subtitle or (
+        is_flat_ui = cluster.is_subtitle or cluster.is_speaker or (
             ang_deg < 2.2 and abs(bottom_w - scr_w) < max(2.0, 0.04 * scr_w)
             and float(np.linalg.norm(side_delta)) < max(2.0, 0.08 * scr_h)
         )
@@ -1889,6 +1902,7 @@ class PerspectiveTracker:
             anchor_quad=cluster.screen_quad.copy(),
             is_flat_ui=is_flat_ui,
             is_subtitle=cluster.is_subtitle,
+            is_speaker=cluster.is_speaker,
             source_rows=tuple(source_rows),
             glyph_mask=glyph_mask,
             caption_tail_quad=tail_quad,
@@ -1967,6 +1981,10 @@ class PerspectiveTracker:
 
     def _caption_revision(self, existing: TrackedSign, probe: TrackedSign, gray: np.ndarray) -> Optional[bool]:
         """Return whether to retain the displayed translation when OCR sees a prefix of the same caption."""
+        if existing.is_subtitle and probe.is_subtitle and self._same_flat_slot(existing, probe):
+            old_text, new_text = _text_identity(existing.signature), _text_identity(probe.signature)
+            if len(new_text) > len(old_text) and new_text.startswith(old_text):
+                return False
         if existing.caption_tail_thumb is None or existing.caption_tail_quad is None:
             return None
         old, new = _caption_body(existing.signature), _caption_body(probe.signature)
@@ -2064,7 +2082,7 @@ class PerspectiveTracker:
 
                 locked_flat = next((
                     idx for idx, existing in enumerate(self._signs)
-                    if idx not in matched_indices and self._retain_flat_reading(existing, probe, latest_tk_gray)
+                    if self._retain_flat_reading(existing, probe, latest_tk_gray)
                 ), None)
                 if locked_flat is not None:
                     matched_indices.add(locked_flat)
@@ -2082,7 +2100,8 @@ class PerspectiveTracker:
                     matched_indices.add(idx)
                     existing.missed_ocr = 0
                     if not keep:
-                        cluster.rendered_font_scr_px = existing.last_font_scr_px
+                        if existing.line_count == len(cluster.lines):
+                            cluster.rendered_font_scr_px = existing.last_font_scr_px
                         replace_ids.add(existing.sign_id)
                         pending.append((cluster, existing.sign_id))
                         pending_now_quads.append(probe.screen_quad)
@@ -2272,8 +2291,9 @@ class PerspectiveTracker:
                         except np.linalg.LinAlgError:
                             pass
                 else:
-                    # Text changed or sign expanded from partial view -> re-translate & replace texture
-                    cluster.rendered_font_scr_px = existing.last_font_scr_px
+                    # Keep the font hint only for revisions of the same subtitle layout.
+                    if not cluster.is_subtitle or (existing.line_count == len(cluster.lines) and sim >= 0.82):
+                        cluster.rendered_font_scr_px = existing.last_font_scr_px
                     replace_ids.add(existing.sign_id)
                     pending.append((cluster, existing.sign_id))
                     pending_now_quads.append(probe.screen_quad)
@@ -2460,10 +2480,19 @@ class PerspectiveTracker:
                 self._signs = [
                     ex for ex in self._signs
                     if ex.sign_id == sign.sign_id or not (
-                        _quad_containment_ratio(ex.screen_quad, sign.screen_quad) >= 0.80
-                        and (
-                            _shares_text(ex.signature, sign.signature)
-                            or _quad_overlap_ratio(ex.screen_quad, sign.screen_quad) >= 0.62
+                        (
+                            sign.is_subtitle and not ex.is_speaker
+                            and any(
+                                _quad_containment_ratio(ex.screen_quad, row) >= 0.61
+                                for row, _ in sign.source_rows
+                            )
+                        )
+                        or (
+                            _quad_containment_ratio(ex.screen_quad, sign.screen_quad) >= 0.80
+                            and (
+                                _shares_text(ex.signature, sign.signature)
+                                or _quad_overlap_ratio(ex.screen_quad, sign.screen_quad) >= 0.62
+                            )
                         )
                     )
                 ]

@@ -146,7 +146,7 @@ class AppConfig:
     cache_file: Path = field(default_factory=lambda: get_app_data_dir() / "translation_cache.json")
     pinned_file: Path = field(default_factory=lambda: get_app_data_dir() / "pinned_translations.json")
     patch_alpha: int = 244
-    blend_mode: str = "seamless"  # "seamless" | "contrast" | "subtitle"
+    blend_mode: str = "subtitle"  # "seamless" | "contrast" | "subtitle"
     smooth_transitions: bool = False
     subtitle_turbo: bool = True
     subtitle_mode: str = "auto"  # "auto" | "always" | "off"
